@@ -17,6 +17,7 @@ draw order differs, and the batched encoder precompute perturbs the encoder
 hidden states at the last bit, so sampled tokens can diverge. Greedy decoding
 matches HF token-for-token.
 """
+import os
 import time
 import torch
 import torch.nn.functional as F
@@ -209,6 +210,14 @@ class CUDAGraphDecoder:
 # so one graph is captured per cache-length bucket and reused across windows.
 _decoder_cache = {}
 
+
+def clear_decoder_cache(model):
+    """Drop graphs retaining this model before a worker swaps adapters (upstream 517f632)."""
+    for key in list(_decoder_cache):
+        if key[0] == id(model):
+            del _decoder_cache[key]
+
+
 # Decoder self-attention cache-length buckets. A static cache attends over its
 # full allocated length every decode step, so we pick the smallest bucket that
 # holds this window's prompt + generation headroom (a bigger cache = slower step).
@@ -334,7 +343,12 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     # monotonic mask and the merged-batch state bookkeeping differs); with CFG we
     # keep the stock O(T^2) processor.
     mono_mask = None
-    if cfg_scale <= 1:
+    # Experimental for the game's single-chart path. Keep only the token
+    # history on CPU. Sampling already needs one scalar read for EOS, so that
+    # same read can drive timing, temperature and lookback without extra syncs.
+    host_history = (decoder_input_ids.shape[0] == 1 and cfg_scale <= 1
+                    and os.environ.get("GRG_HOST_HISTORY") == "1")
+    if cfg_scale <= 1 and not host_history:
         rest = LogitsProcessorList([p for p in logits_processor_list
                                     if not isinstance(p, MonotonicTimeShiftLogitsProcessor)])
         if len(rest) != len(logits_processor_list):  # one was actually removed
@@ -345,7 +359,11 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     b0 = decoder_input_ids.shape[0]
     model_max = model.config.max_target_positions
     enc_hidden = encoder_outputs.last_hidden_state  # (B, L_enc, D)
-    eos_t = torch.tensor(eos_token_ids, device=device, dtype=torch.long)
+    if host_history:
+        eos_set = frozenset(eos_token_ids)
+        positions = torch.arange(model_max, device=device)
+    else:
+        eos_t = torch.tensor(eos_token_ids, device=device, dtype=torch.long)
     # The true generation limit, matching the non-compiled path (which caps at
     # max_length and its full-size cache). We must never stop a window short of
     # this just because a bucket was too small.
@@ -386,7 +404,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         # Preallocated id buffer: O(1) append + O(1) view of the sequence so far,
         # replacing the per-step growing torch.cat (O(T^2)/window). Processors that
         # still need history (types_first) read a cheap slice view.
-        id_buffer = torch.empty((b0, win_max), dtype=torch.long, device=device)
+        id_buffer = torch.empty((b0, win_max), dtype=torch.long, device="cpu" if host_history else device)
         id_buffer[:, :prompt_len] = decoder_input_ids
 
         generated = []
@@ -405,16 +423,22 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
             # the processor list omits (matching model.generate's sampling step).
             next_token = _sample(proc_logits, do_sample, top_p, top_k, 1.0)
 
-            id_buffer[:, cur_len] = next_token.reshape(b0)
+            if host_history:
+                token = next_token.item()
+                id_buffer[0, cur_len] = token
+            else:
+                id_buffer[:, cur_len] = next_token.reshape(b0)
             generated.append(next_token)
             if mono_mask is not None:
                 mono_mask.update(next_token)
             cur_len += 1
 
-            if torch.isin(next_token, eos_t).any().item():
+            finished = token in eos_set if host_history else torch.isin(next_token, eos_t).any().item()
+            if finished:
                 truncated = False
                 break
-            cache_position = torch.tensor([cur_len - 1], device=device, dtype=torch.long)
+            cache_position = (positions[cur_len - 1:cur_len] if host_history else
+                              torch.tensor([cur_len - 1], device=device, dtype=torch.long))
             last_logits = decoder.replay(next_token, cache_position)
         return generated, truncated
 

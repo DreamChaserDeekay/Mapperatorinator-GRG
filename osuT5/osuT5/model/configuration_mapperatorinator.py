@@ -1,7 +1,17 @@
+from copy import deepcopy
+from functools import lru_cache
+
 from transformers import PretrainedConfig, T5Config, WhisperConfig, MoonshineConfig
 
 from .custom_transformers import NWhisperConfig, RoPEWhisperConfig
 from .custom_transformers.configuration_varwhisper import VarWhisperConfig
+
+
+@lru_cache(maxsize=8)
+def _backbone_defaults(config_type, name):
+    # Transformers also instantiates default configs when comparing generation
+    # settings. Resolve each remote backbone once per process, never share edits.
+    return config_type.from_pretrained(name)
 
 
 class MapperatorinatorConfig(PretrainedConfig):
@@ -65,17 +75,17 @@ class MapperatorinatorConfig(PretrainedConfig):
     ):
         # Get backbone model config
         if backbone_model_name.startswith("google/t5"):
-            config = T5Config.from_pretrained(backbone_model_name)
+            config = deepcopy(_backbone_defaults(T5Config, backbone_model_name))
         elif backbone_model_name.startswith("openai/whisper"):
-            config = WhisperConfig.from_pretrained(backbone_model_name)
+            config = deepcopy(_backbone_defaults(WhisperConfig, backbone_model_name))
         elif backbone_model_name.startswith("UsefulSensors/moonshine"):
-            config = MoonshineConfig.from_pretrained(backbone_model_name)
+            config = deepcopy(_backbone_defaults(MoonshineConfig, backbone_model_name))
         elif backbone_model_name.startswith("OliBomby/nwhisper"):
-            config = NWhisperConfig.from_pretrained("openai/whisper" + backbone_model_name[17:])
+            config = deepcopy(_backbone_defaults(NWhisperConfig, "openai/whisper" + backbone_model_name[17:]))
         elif backbone_model_name.startswith("Tiger14n/ropewhisper"):
-            config = RoPEWhisperConfig.from_pretrained("openai/whisper" + backbone_model_name[20:])
+            config = deepcopy(_backbone_defaults(RoPEWhisperConfig, "openai/whisper" + backbone_model_name[20:]))
         elif backbone_model_name.startswith("OliBomby/varwhisper"):
-            config = VarWhisperConfig.from_pretrained("openai/whisper" + backbone_model_name[19:])
+            config = deepcopy(_backbone_defaults(VarWhisperConfig, "openai/whisper" + backbone_model_name[19:]))
         else:
             raise NotImplementedError
 

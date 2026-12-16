@@ -355,6 +355,21 @@ def sdpa_attention_forward(
     if local_attention != (-1, -1):
         attention_mask = sliding_window_mask
 
+    # For single-token CPU decoding the static cache is often mostly empty.
+    # Slice views only, keeping the full cache for subsequent writes. Custom
+    # masks, cross attention, prefill and CUDA graphs retain their full shape.
+    position = _kwargs.get("cache_position")
+    if (query.device.type == "cpu" and query.shape[-2] == 1 and bs == 1
+            and module.is_causal and not module.training and not torch.compiler.is_compiling()
+            and position is not None and position.numel() == 1
+            and attention_mask is not None and attention_mask.is_floating_point()
+            and attention_mask.shape[-1] == key.shape[-2]):
+        used = int(position.item()) + 1
+        if (0 < used < key.shape[-2] and (attention_mask[..., used:] == torch.finfo(attention_mask.dtype).min).all()
+                and (attention_mask[..., used - 1] == 0).all()):
+            key, value = key[..., :used, :], value[..., :used, :]
+            attention_mask = attention_mask[..., :used]
+
     attn_output = (
         F.scaled_dot_product_attention(
             query,
@@ -561,6 +576,7 @@ class VarWhisperAttention(nn.Module):
                 query=query_states,
                 key=key_states,
                 value=value_states,
+                cache_position=cache_position,
             )
 
         hidden_states, *rest = attn_outputs

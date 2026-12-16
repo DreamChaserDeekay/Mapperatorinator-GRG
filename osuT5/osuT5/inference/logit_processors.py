@@ -74,7 +74,7 @@ class ConditionalTemperatureLogitsWarper(LogitsProcessor):
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.Tensor:
         if len(self.conditionals) > 0:
-            lookback = input_ids[0, -self.max_offset:].cpu()
+            lookback = input_ids[0, -self.max_offset:].tolist()
             for temperature, tokens, offset in self.conditionals:
                 if len(lookback) >= offset and lookback[-offset] in tokens:
                     return scores / temperature
@@ -104,6 +104,7 @@ class LookbackBiasLogitsWarper(LogitsProcessor):
         for event_type in TIMED_EVENTS:
             if event_type in tokenizer.event_start:
                 self.timed_tokens.extend(list(range(tokenizer.event_start[event_type], tokenizer.event_end[event_type])))
+        self._timed = frozenset(self.timed_tokens)
         self.timed_tokens = torch.tensor(self.timed_tokens, dtype=torch.long, device=device)
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.Tensor:
@@ -130,8 +131,15 @@ class LookbackBiasLogitsWarper(LogitsProcessor):
 
         if input_ids.shape[1] != 0 and self.last_scores is not None:
             last_token = input_ids[:, -1]
-            last_timed = torch.isin(last_token, self.timed_tokens)
-            if last_timed.any():
+            # A single history on the host already has the sampled token.
+            # Keep scores on their original device and avoid a CUDA round trip.
+            single = input_ids.device.type == "cpu" and last_token.numel() == 1
+            if single:
+                apply = last_token.item() in self._timed
+            else:
+                last_timed = torch.isin(last_token, self.timed_tokens)
+                apply = last_timed.any()
+            if apply:
                 # The scores are for a timeshift event
                 last_probs = F.softmax(self.last_scores, dim=-1)
                 probs = F.softmax(scores, dim=-1)
@@ -144,7 +152,7 @@ class LookbackBiasLogitsWarper(LogitsProcessor):
                 prob_eos_extra = torch.clip((s - 1) * prob_eos / prob_event, 0, 1)  # Clip to avoid numerical instability
                 probs[:, self.lookback_start] = prob_eos_extra  # This will be treated as eos if trim lookback is true
 
-                scores_processed = torch.where(last_timed.unsqueeze(1), torch.log(probs), scores)
+                scores_processed = torch.log(probs) if single else torch.where(last_timed.unsqueeze(1), torch.log(probs), scores)
 
         self.last_scores = scores
         return scores_processed
@@ -156,10 +164,26 @@ class MonotonicTimeShiftLogitsProcessor(LogitsProcessor):
         self.time_shift_start = tokenizer.event_start[EventType.TIME_SHIFT]
         self.time_shift_end = tokenizer.event_end[EventType.TIME_SHIFT]
         self.sos_ids = torch.tensor([tokenizer.sos_id] + list(getattr(tokenizer, "context_sos", {}).values()))
+        self._sos = frozenset(self.sos_ids.tolist())
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         device = input_ids.device
         batch_size, seq_len = input_ids.shape
+        if device.type == "cpu" and batch_size == 1 and not torch.compiler.is_compiling():
+            # Scan only the recent suffix in ordinary decode steps. No state
+            # carried across windows, retries or non-contiguous prompts.
+            start, end = self.time_shift_start, self.time_shift_end
+            while seq_len:
+                left = max(0, seq_len - 32)
+                for token in reversed(input_ids[0, left:seq_len].tolist()):
+                    if token in self._sos:
+                        return scores
+                    if start <= token < end:
+                        scores[:, start:token] = -torch.inf
+                        return scores
+                seq_len = left
+            return scores
+
         self.sos_ids = self.sos_ids.to(device)
 
         # Create masks for time_shift and sos tokens
