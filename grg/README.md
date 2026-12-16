@@ -77,3 +77,74 @@ All eight comparisons matched. The warmed three-chart median fell from
 60.497 s to 49.779 s (17.7%). One first call was slower. This small experiment
 uses one short synthetic clip. Do not extrapolate to CUDA, v32, other songs,
 or complete game latency including retries. The graph optimization is off.
+
+## Experimental repeat guidance for mania
+
+This opt-in experiment targets a specific failure. A second chorus can
+turn an almost entirely tapped melody into a series of long holds even
+when the recording is nearly the same. The decoder reads the completed
+first phrase before sampling the repeat. No weights or global hold ratio
+change. The default `mania_repeat_spans` is empty.
+
+* `grg.repeats.verified_repeats(analysis)` reads the game's local analysis.
+  A common group must also have confidence >= 0.70 on both sections,
+  comparable energy and duration (ratio >= 0.80), and one-to-one onset
+  agreement within 35 ms (at least eight and >= 80% of the larger count).
+  It requires six pitched matches and >= 70% agreement within one semitone.
+  No ground truth, reference charts or player history are inputs.
+* In a sequential, local, single-beam mania MAP decode with time first,
+  the source must already be complete and contain at least eight distinct
+  tap times. More than one hold onset per twenty tap times disables the
+  prior for that phrase. Within 30 ms of a corresponding tap, subtract
+  2.5 from the hold-start logit after temperature. Mixed hold/tap times
+  are exempt. The model still chooses timing, columns, chords and releases.
+  Its later choices can change as the generated context changes.
+* When both waveform and onset analysis verify a decaying tail followed by
+  at least a second of silence, remove new heads in that tail after a guided
+  phrase. Keep release groups intact. The game should still apply its own
+  silence handling. This guard only covers the verified end of a repeat.
+* An explicit hold ratio, parallel windows, beam search, remote inference,
+  types-first tokenization or missing evidence disables guidance. Default
+  game installations do not send the spans. A future game integration should
+  send the verified spans on each request, include a guidance version and
+  span digest in chart and fit keys, and keep the setting off by default.
+
+Run from the fork root with the mapper runtime and a new output directory.
+Provide the matching audio, timing file and offline analysis from one song.
+Only use a trusted local worker. The test runner loads it into this process.
+
+```powershell
+python -m unittest grg.test_repeats grg.test_decode
+python -m grg.compare_repeats --worker ../game/server/rhythm_server/mapper/worker.py --audio repeat.wav --analysis analysis.json --timing 4K-timing.osu --keys 4 --stars 3.13 --seed 103 --out repeat-pair
+```
+
+The runner writes `base.osu`, `guided.osu` and `report.json`. It counts raw
+objects, holds and distinct attack times in equally long phrases, allowing
+a 35 ms early downbeat. The two outputs use identical inputs and seed.
+For a game-side comparison, use the game server's Python environment.
+
+```powershell
+python ../game/scripts/mapper_quality.py --analysis analysis.json --mode 4K --osu base=repeat-pair/base.osu --osu guided=repeat-pair/guided.osu
+```
+
+### CPU pilot
+
+The 150 BPM test used the game's `make_song(bpm=150., bars=40, seed=103,
+repeat_melody=True)`, v32-mini, 4K, 3.13 stars and 0.5/0.4 window overlap.
+The timing file was held fixed within each pair (known tempo for 103,
+analyzed tempo for 1). Each chorus spans eight bars. The last column counts
+the 64 known lead positions where the two choruses had identical nonempty
+lane sets within 35 ms, after the game's musicality pass at `5278581` and
+before any tier retry. The lead labels are for evaluation only.
+
+| Seed | First chorus notes | Second chorus notes | Second chorus holds | Matching positions |
+| --- | ---: | ---: | ---: | ---: |
+| 103 | 177 | 93 → 159 | 54 → 2 | 8 → 24 |
+| 1 | 161 | 111 → 111 | 54 → 5 | 52 → 60 |
+
+The second seed still had 78 attack times versus 128 in the first chorus.
+In a separate 165 BPM run (song and model seed 74, 2.44 stars), the first
+chorus already contained 11 holds. The guide stayed inactive and the parsed
+365 notes matched. This pilot covers one positive fixture and one negative
+control. It does not establish effects on natural songs, other key counts,
+retries, GPU throughput or player preference.

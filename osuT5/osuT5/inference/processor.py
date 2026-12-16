@@ -13,6 +13,7 @@ from tqdm import tqdm
 
 from config import InferenceConfig
 from .compiled_decode import model_generate_compiled
+from .repeat_guide import repeat_guide, without_tail_starts
 from .server import InferenceClient, model_generate, model_forward, precompute_encoder_outputs
 from ..dataset.osu_parser import OsuParser
 from ..dataset.data_utils import (update_event_times, remove_events_of_type, get_hold_note_ratio,
@@ -156,6 +157,7 @@ class Processor(object):
         # inference.py disables it on other devices. When the model is an
         # InferenceClient this flag lives on the server instead.
         self.fast_decoder_loop = args.fast_decoder_loop
+        self.repeat_spans = getattr(args, "mania_repeat_spans", ())
         self.last_generation_stats: dict[str, float | int] | None = None
 
     def model_generate(self, model_kwargs, **generate_kwargs: Any) -> Any:
@@ -262,6 +264,10 @@ class Processor(object):
         )
 
         generate_func = self.generate_parallel if self.parallel else self.generate_sequential
+        if (self.repeat_spans and generation_config.gamemode == 3 and generation_config.hold_note_ratio is None
+                and not self.parallel and not self.types_first and not isinstance(self.model, InferenceClient)
+                and self.num_beams == 1):
+            inputs["repeat_spans"] = self.repeat_spans
         self._reset_generation_stats()
         if isinstance(self.model, InferenceClient):
             with self.model:
@@ -271,6 +277,8 @@ class Processor(object):
 
         # Post-process events
         for context in out_context_data:
+            if "repeat_cutoff" in context:
+                context["events"] = without_tail_starts(context["events"], context["repeat_cutoff"])
             # Regenerate event times
             context["event_times"] = []
             update_event_times(context["events"], context["event_times"], song_length, self.types_first)
@@ -328,6 +336,7 @@ class Processor(object):
             model_kwargs: dict[str, Any],
             req_special_tokens: list[str],
             verbose: bool = True,
+            repeat_spans=(),
     ):
         """Generate windows sequentially, reusing encoder outputs precomputed in a
         single batched pass before the decode loop. Each window skips the
@@ -396,6 +405,16 @@ class Processor(object):
 
                 [prompt, uncond_prompt], max_len = self.pad_prompts([cond_prompt, uncond_prompt])
 
+                guide = None
+                if repeat_spans and context["context_type"] == ContextType.MAP:
+                    guide = repeat_guide(
+                        self.tokenizer, repeat_spans, context["events"], context["event_times"],
+                        frame_time, self.lookback_time if trim_lookback else 0,
+                        self.lookahead_max_time if trim_lookahead else self.miliseconds_per_sequence,
+                        max_len, MILISECONDS_PER_STEP,
+                    )
+                    if guide is not None and guide.cutoff is not None:
+                        context["repeat_cutoff"] = guide.cutoff
                 result, generation_stats = self.model_generate(
                     model_kwargs | dict(
                         encoder_outputs=enc_hidden[wi:wi + 1],
@@ -407,6 +426,7 @@ class Processor(object):
                     lookback_time=self.lookback_time if trim_lookback else 0,
                     lookahead_time=self.lookahead_time if trim_lookahead else 0,
                     context_type=context["context_type"].value,
+                    **({"repeat_guide": guide} if guide is not None else {}),
                 )
                 self._record_generation_stats(generation_stats)
                 if verbose:

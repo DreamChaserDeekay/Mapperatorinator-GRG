@@ -268,6 +268,10 @@ def model_generate(model, tokenizer, model_kwargs, generate_kwargs):
         lookback_time, model.device,
     )
 
+    guide = generate_kwargs.pop("repeat_guide", None)
+    if guide is not None:
+        logits_processor_list.append(guide)
+
     # Prepare cache
     cache = get_cache(model, batch_size, generate_kwargs.get('num_beams', 1), cfg_scale)
     pad_token_id = generate_kwargs.get('pad_token_id', getattr(tokenizer, 'pad_id', None))

@@ -338,6 +338,9 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         timing_temperature, mania_column_temperature, taiko_hit_temperature,
         lookback_time, device,
     )
+    guide = generate_kwargs.pop("repeat_guide", None)
+    if guide is not None:
+        logits_processor_list.append(guide)
     # Hoist MonotonicTimeShift out of the per-step list into an O(1) incremental
     # masker. Only safe without CFG (CFG merges the 2-stream logits before the
     # monotonic mask and the merged-batch state bookkeeping differs); with CFG we
