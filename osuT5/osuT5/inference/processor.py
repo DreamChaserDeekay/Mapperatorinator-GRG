@@ -158,6 +158,10 @@ class Processor(object):
         # InferenceClient this flag lives on the server instead.
         self.fast_decoder_loop = args.fast_decoder_loop
         self.repeat_spans = getattr(args, "mania_repeat_spans", ())
+        self.melody = getattr(args, "mania_melody", ())
+        self.density = getattr(args, "mania_density", 0.)
+        self.grg_accelerate = getattr(args, "grg_accelerate", False) and args.gamemode == 3
+        self.grg_stats = getattr(args, "grg_stats", {})
         self.last_generation_stats: dict[str, float | int] | None = None
 
     def model_generate(self, model_kwargs, **generate_kwargs: Any) -> Any:
@@ -180,6 +184,13 @@ class Processor(object):
         if isinstance(self.model, InferenceClient):
             response = self.model.generate(model_kwargs, generate_kwargs2)
             return response, getattr(self.model, "last_generation_stats", None)
+        if self.grg_accelerate and self.model.device.type == "cpu" and not self.parallel:
+            from .cpu_block import generate_cpu, supports
+            if supports(self.model, model_kwargs, generate_kwargs2):
+                result, stats = generate_cpu(self.model, self.tokenizer, model_kwargs, generate_kwargs2)
+                for key in ("generated_tokens", "block_calls"):
+                    self.grg_stats[key] = self.grg_stats.get(key, 0) + stats[key]
+                return result, stats
         # Batch-1 requests with precomputed encoder outputs go through the fast
         # decoder loop when enabled (it is captured for a fixed batch size and
         # cannot do beam search). With an InferenceClient the equivalent dispatch
@@ -264,10 +275,12 @@ class Processor(object):
         )
 
         generate_func = self.generate_parallel if self.parallel else self.generate_sequential
-        if (self.repeat_spans and generation_config.gamemode == 3 and generation_config.hold_note_ratio is None
+        if ((self.repeat_spans or self.melody) and generation_config.gamemode == 3
                 and not self.parallel and not self.types_first and not isinstance(self.model, InferenceClient)
                 and self.num_beams == 1):
-            inputs["repeat_spans"] = self.repeat_spans
+            if generation_config.hold_note_ratio is None:
+                inputs["repeat_spans"] = self.repeat_spans
+            inputs["guide_keys"] = generation_config.keycount
         self._reset_generation_stats()
         if isinstance(self.model, InferenceClient):
             with self.model:
@@ -337,6 +350,7 @@ class Processor(object):
             req_special_tokens: list[str],
             verbose: bool = True,
             repeat_spans=(),
+            guide_keys=0,
     ):
         """Generate windows sequentially, reusing encoder outputs precomputed in a
         single batched pass before the decode loop. Each window skips the
@@ -362,7 +376,7 @@ class Processor(object):
             song_positions = None
 
         # Precompute encoder outputs for all windows in one batched pass
-        t0 = _time.perf_counter() if verbose else 0
+        t0 = _time.perf_counter() if verbose or self.grg_accelerate else 0
         if verbose:
             print(f"Precomputing encoder outputs for {n_windows} windows...")
         if isinstance(self.model, InferenceClient):
@@ -376,10 +390,17 @@ class Processor(object):
             enc_hidden = self.model.precompute_encoder(precompute_kwargs)  # (N, L_enc, D)
         else:
             with torch.no_grad():
-                enc_hidden = precompute_encoder_outputs(
-                    self.model, all_frames, cond_kwargs, song_positions,
-                    batch_size=self.max_batch_size,
-                )
+                if self.grg_accelerate:
+                    from .encoder_cache import cached_encode
+                    enc_hidden = cached_encode(self.model, all_frames, cond_kwargs, song_positions,
+                                               batch_size=self.max_batch_size, stats=self.grg_stats)
+                else:
+                    enc_hidden = precompute_encoder_outputs(
+                        self.model, all_frames, cond_kwargs, song_positions, batch_size=self.max_batch_size,
+                    )
+        if self.grg_accelerate:
+            elapsed = _time.perf_counter() - t0
+            self.grg_stats["encoder_seconds"] = self.grg_stats.get("encoder_seconds", 0.) + elapsed
         if verbose:
             print(f"Encoder precompute: {_time.perf_counter() - t0:.2f}s "
                   f"({(_time.perf_counter() - t0) / n_windows * 1000:.1f} ms/window)")
@@ -406,12 +427,13 @@ class Processor(object):
                 [prompt, uncond_prompt], max_len = self.pad_prompts([cond_prompt, uncond_prompt])
 
                 guide = None
-                if repeat_spans and context["context_type"] == ContextType.MAP:
+                if guide_keys and context["context_type"] == ContextType.MAP:
                     guide = repeat_guide(
                         self.tokenizer, repeat_spans, context["events"], context["event_times"],
                         frame_time, self.lookback_time if trim_lookback else 0,
                         self.lookahead_max_time if trim_lookahead else self.miliseconds_per_sequence,
-                        max_len, MILISECONDS_PER_STEP,
+                        max_len, MILISECONDS_PER_STEP, keys=guide_keys, melody=self.melody,
+                        density=self.density,
                     )
                     if guide is not None and guide.cutoff is not None:
                         context["repeat_cutoff"] = guide.cutoff

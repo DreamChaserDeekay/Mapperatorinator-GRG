@@ -280,7 +280,9 @@ def resolve_model_checkpoint_path(
     if isinstance(ckpt_path, Path):
         gamemode_path = ckpt_path / subfolder
         if gamemode_path.is_dir():
-            return gamemode_path, None
+            # Transformers passes subfolder directly to os.path.join.
+            # The mode directory is already part of this local path.
+            return gamemode_path, ""
         return ckpt_path, ""
 
     try:
@@ -367,7 +369,10 @@ def load_model_loaders(
             tokenizer.load_state_dict(tokenizer_state)
         return tokenizer
 
-    tokenizer = tokenizer_loader()
+    # Only constructors which build the network from scratch need a
+    # tokenizer. A pretrained model reads its own config, and the caller
+    # will load the tokenizer once after the weights are ready.
+    tokenizer = tokenizer_loader() if not ckpt_path or _is_local_custom_checkpoint(ckpt_path) else None
 
     def model_loader():
         dtype = _precision_to_dtype(precision)

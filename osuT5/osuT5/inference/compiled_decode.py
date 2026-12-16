@@ -213,6 +213,8 @@ _decoder_cache = {}
 
 def clear_decoder_cache(model):
     """Drop graphs retaining this model before a worker swaps adapters (upstream 517f632)."""
+    from .encoder_cache import clear_encoder_cache
+    clear_encoder_cache(model)
     for key in list(_decoder_cache):
         if key[0] == id(model):
             del _decoder_cache[key]
@@ -346,11 +348,11 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     # monotonic mask and the merged-batch state bookkeeping differs); with CFG we
     # keep the stock O(T^2) processor.
     mono_mask = None
-    # Experimental for the game's single-chart path. Keep only the token
-    # history on CPU. Sampling already needs one scalar read for EOS, so that
-    # same read can drive timing, temperature and lookback without extra syncs.
+    # The guided single-chart path needs a short suffix. Sampling already
+    # reads one scalar for EOS, so keep those IDs on the host rather than
+    # launching a history scan on the GPU for every generated token.
     host_history = (decoder_input_ids.shape[0] == 1 and cfg_scale <= 1
-                    and os.environ.get("GRG_HOST_HISTORY") == "1")
+                    and os.environ.get("GRG_HOST_HISTORY", "1" if guide is not None else "0") == "1")
     if cfg_scale <= 1 and not host_history:
         rest = LogitsProcessorList([p for p in logits_processor_list
                                     if not isinstance(p, MonotonicTimeShiftLogitsProcessor)])

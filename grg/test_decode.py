@@ -74,6 +74,39 @@ class DecodeTest(unittest.TestCase):
             self.assertEqual(one.backbone_config.max_target_positions, 128)
             self.assertEqual(two.backbone_config.max_target_positions, 512)
 
+    def test_backbone_config_prefers_local_but_can_fill_a_miss(self):
+        _backbone_defaults.cache_clear()
+        self.addCleanup(_backbone_defaults.cache_clear)
+        with patch.object(WhisperConfig, "from_pretrained", side_effect=[OSError(), WhisperConfig()]) as load:
+            _backbone_defaults(WhisperConfig, "openai/whisper-small")
+            self.assertEqual(load.call_count, 2)
+            self.assertTrue(load.call_args_list[0].kwargs["local_files_only"])
+            self.assertNotIn("local_files_only", load.call_args_list[1].kwargs)
+
+    def test_local_mania_mode_is_already_in_the_model_path(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from osuT5.osuT5.utils import model_utils
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            mode = root / "gamemode=3"
+            mode.mkdir()
+            WhisperConfig(d_model=64).save_pretrained(mode)
+            path, subfolder = model_utils.resolve_model_checkpoint_path(str(root), gamemode=3)
+            self.assertEqual((path, subfolder), (mode, ""))
+            config = WhisperConfig.from_pretrained(path, subfolder=subfolder, local_files_only=True)
+            self.assertEqual(config.d_model, 64)
+            self.assertEqual(model_utils.get_model_checkpoint_subfolder(path, subfolder), "gamemode=3")
+            self.assertEqual(model_utils.resolve_model_checkpoint_path(root, 3, False), (root, ""))
+
+    def test_pretrained_tokenizer_is_loaded_only_when_requested(self):
+        from osuT5.osuT5.utils import model_utils
+        with patch.object(model_utils.Tokenizer, "from_pretrained") as load:
+            _, get_tokenizer = model_utils.load_model_loaders("fixture/mania", None, "cpu")
+            load.assert_not_called()
+            get_tokenizer()
+            self.assertEqual(load.call_count, 1)
+
     def test_sdpa_masked_tail_only(self):
         rng = torch.Generator().manual_seed(41)
         mod = SimpleNamespace(is_causal=True, training=False)

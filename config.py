@@ -30,6 +30,9 @@ class InferenceConfig:
     keycount: Optional[int] = None  # Number of keys to use for mania
     hold_note_ratio: Optional[float] = None  # Ratio of how many hold notes to generate in mania
     mania_repeat_spans: list[dict[str, float]] = field(default_factory=list)  # Verified repeats, in ms (GRG)
+    mania_melody: list[list[float]] = field(default_factory=list)  # Optional ms, register, confidence, pitch
+    mania_density: float = 0.0  # Soft reference notes/s for repeated chords only
+    grg_accelerate: bool = False  # Single-stream CPU blocks and bounded encoder reuse
     scroll_speed_ratio: Optional[float] = None  # Ratio of how many scroll speed changes to generate in mania and taiko
     descriptors: Optional[list[str]] = None  # List of descriptors to use for style
     negative_descriptors: Optional[list[str]] = None  # List of descriptors to avoid when using classifier-free guidance

@@ -18,8 +18,50 @@ model weights, training data or player records are distributed with this branch.
   held by the graph cache. The worker still owns adapter identity and reload policy.
 * `GRG_HOST_HISTORY=1` opts into a CUDA graph experiment for single-stream
   requests without CFG. It reuses the scalar EOS read for token history. The
-  default is off. The CPU tests simulate graph replay and do not establish
+  default is on for windows with a mania guide, off otherwise. Set
+  `GRG_HOST_HISTORY=0` to opt out. The CPU tests simulate graph replay and do not establish
   GPU throughput, memory use or numerical equivalence on real hardware.
+
+## Accelerated mania generation
+
+The game worker opts in with `grg_accelerate=True`. A single CPU fp32
+VarWhisper stream with SDPA, the default rotary embedding, no padding,
+one beam and no CFG is eligible for block verification. Other layouts
+keep the regular decoder. Each forward verifies up to five guesses after
+the accepted prefix. Guesses come from earlier relative time steps, snap
+tokens and event groups. Every emitted token still passes through the
+model, logits processors and sampler. A rejected suffix is overwritten
+before reuse. Floating point differences between kernel shapes can change
+a sampled map, so compare quality as well as throughput.
+
+The optional encoder cache holds one contiguous result of at most 256 MiB
+in process memory. It requires an unconditional encoder. A key includes the
+waveform windows, model identity and tensor versions, batch size, device,
+precision and thread settings. Changing any of these or calling
+`clear_decoder_cache(model)` invalidates reuse.
+
+Two independent controls modify mania logits in the sequential time-first
+path. They accept audio analysis and the current generated prefix only.
+
+* `mania_melody` contains time, normalized register, confidence and pitch.
+  Nearby single notes favor the direction from the last played column.
+  A pitch outside the confidence or interval limits gets no motion bonus.
+* `mania_repeat_spans` marks verified returns. A positive `mania_density`
+  (notes per second) enables soft chord-size and attack guidance plus short
+  syncopation guidance in 4K. Wider layouts use the next-attack bonus only
+  for rapid tap runs with few holds. A dense passage in the first appearance gets
+  less weight. Supplying a manual hold ratio disables repeat transfer.
+
+To isolate repetition with the same melody inputs and fixed timing, use
+the mapper runtime's Python from the fork root. Supply a fresh output folder.
+The example density approximates 4K level 13 at 150 BPM. This comparison
+reports raw outputs, before game-side difficulty fitting, FX and lane scoring.
+The second run may reuse the encoder, so do not use it as a latency benchmark.
+
+```powershell
+python -m unittest grg.test_decode grg.test_repeats grg.test_acceleration
+python -m grg.compare_repeats --worker ../game/server/rhythm_server/mapper/worker.py --audio ../repeat.wav --analysis ../analysis.json --timing ../4K-timing.osu --out ../test-pair --seed 103 --keys 4 --stars 3.13 --accelerate --melody --density 8.1
+```
 
 ## Reproduction
 
@@ -52,7 +94,11 @@ between rounds. Each process generates 4K/6K/8K/4K at 3.13 stars with seeds
 The first call includes model loading after the worker imports. The other
 three calls contribute to the median warm total in seconds. Each JSON line
 compares the output device, precision, count and SHA-256 from [TimingPoints]
-through the last note. A mismatch exits nonzero. Maps are temporary.
+through the last note. A mismatch exits nonzero. Maps are temporary. Add `--cpu-blocks`
+with a GRG worker supporting acceleration to enable only the new CPU
+path on the candidate at the same star rating. This is a strict diagnostic.
+Mismatches are possible even without melodic or repeat guidance because
+different floating point kernels can change a categorical sample.
 
 The benchmark measures raw generation. It cannot establish playability or
 melodic consistency. Run a separate music evaluation with real songs and
@@ -127,7 +173,7 @@ For a game-side comparison, use the game server's Python environment.
 python ../game/scripts/mapper_quality.py --analysis analysis.json --mode 4K --osu base=repeat-pair/base.osu --osu guided=repeat-pair/guided.osu
 ```
 
-### CPU pilot
+### Hold-only pilot at `1814bee`
 
 The 150 BPM test used the game's `make_song(bpm=150., bars=40, seed=103,
 repeat_melody=True)`, v32-mini, 4K, 3.13 stars and 0.5/0.4 window overlap.
@@ -148,3 +194,33 @@ chorus already contained 11 holds. The guide stayed inactive and the parsed
 365 notes matched. This pilot covers one positive fixture and one negative
 control. It does not establish effects on natural songs, other key counts,
 retries, GPU throughput or player preference.
+
+### Comparing attack and chord guidance
+
+The following CPU runs keep v32-mini, the timing file, seed, star request,
+melody guidance and CPU verified decoding fixed. Each pair uses the same
+game-side lane algorithm, before tier fitting. The only switch is repeat
+guidance. The two fixtures each have 40 bars and a repeated melody.
+The 165 BPM fixture uses its own analyzed
+timing. No reference note labels are sent to the model.
+
+| BPM | Keys | Decoder seed | Stars | Shared eighths | Same chord size | Same lane set | Difference across sixteenths |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+|150|4|1|3.13|64|28 → 41|24 → 40|86 → 24|
+|150|4|103|3.13|64|63 → 64|63 → 64|1 → 0|
+|150|6|103|3.16|64|31 → 63|29 → 61|33 → 1|
+|165|4|103|3.13|64|52 → 49|46 → 47|42 → 17|
+|165|4|74|2.44|56|55 → 55|55 → 55|9 → 9|
+
+For each chorus pair, assign hits to their nearest sixteenth. The first
+two match counts use eighth-note positions occupied in both choruses.
+The final column sums absolute differences in number of lanes at **all**
+sixteenths, including missing hits. Lower is closer. Seed 74/165 BPM
+retained all 365 notes unchanged. Chord size agreement decreased in one
+case. The figures describe these two synthetic tracks only.
+
+The encoder now writes chunks to one preallocated CPU buffer. A short
+last chunk preserves its own conditioning. The optional per-request stats
+report encoder time (including cache lookup) in `encoder_seconds`.
+Pretrained checkpoints load their tokenizer once and use local backbone
+configuration files when available.

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import runpy
 
-from grg.repeats import verified_repeats
+from grg.repeats import melody_points, verified_repeats
 
 
 def counts(osu, spans):
@@ -36,8 +36,15 @@ def main():
     p.add_argument("--stars", type=float, default=3.13)
     p.add_argument("--model", default="v32-mini")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    p.add_argument("--accelerate", action="store_true", help="Use CPU blocks and reuse eligible encodings in both arms")
+    p.add_argument("--melody", action="store_true", help="Use the same audio-only melody cues in both arms")
+    p.add_argument("--density", type=float, default=0., help="Reprise reference in notes/s, zero for hold guidance only")
     args = p.parse_args()
-    spans = verified_repeats(json.loads(args.analysis.read_text(encoding="utf-8-sig")))
+    if not 0 <= args.density < 50:
+        p.error("--density must be in [0, 50)")
+    analysis = json.loads(args.analysis.read_text(encoding="utf-8-sig"))
+    spans = verified_repeats(analysis, fragments=args.density > 0)
+    lead = melody_points(analysis) if args.melody else []
     if not spans:
         p.error("No verified repeated phrases. No model was loaded.")
 
@@ -52,15 +59,20 @@ def main():
     class Generator(worker["Generator"]):
         def args_for(self, request):
             cfg = super().args_for(request)
+            cfg.grg_accelerate = args.accelerate
+            cfg.grg_stats = {}
+            cfg.mania_melody = lead
             if request["guided"]:
                 cfg.mania_repeat_spans = spans
+                cfg.mania_density = args.density
             return cfg
 
     generator = Generator(root)
     if Path(generator.inference.__file__).resolve() != root / "inference.py":
         raise RuntimeError("Worker imported a different checkout")
     out.mkdir(parents=True, exist_ok=False)
-    report = dict(spans=spans, seed=args.seed, keys=args.keys, stars=args.stars, model=args.model)
+    report = dict(spans=spans, seed=args.seed, keys=args.keys, stars=args.stars, model=args.model,
+                  melodyPoints=len(lead), density=args.density, accelerate=args.accelerate)
     for name in ("base", "guided"):
         folder = out / name
         folder.mkdir()

@@ -145,8 +145,10 @@ def precompute_encoder_outputs(model, frames: torch.Tensor, cond_kwargs: dict,
              (~1.5 MB per window) next to the decode cost.
     """
     n = frames.shape[0]
+    if not n or batch_size < 1:
+        raise ValueError('Expected at least one audio window and a positive encoder batch size')
     device = model.device
-    chunks = []
+    output = None
     model.eval()
 
     for start in range(0, n, batch_size):
@@ -201,10 +203,17 @@ def precompute_encoder_outputs(model, frames: torch.Tensor, cond_kwargs: dict,
             inputs_embeds = model.encoder_embedder(inputs_embeds)
 
         input_features = torch.swapaxes(inputs_embeds, 1, 2)  # (b, D, L)
-        enc_out = model.transformer.model.encoder(input_features)
-        chunks.append(enc_out.last_hidden_state.cpu())  # (b, L_enc, D)
+        hidden = model.transformer.model.encoder(input_features).last_hidden_state
+        if bsz == n:
+            return hidden.cpu().contiguous()
+        # Avoid retaining the per-batch results as well as a second song-sized
+        # concatenation. Copy one chunk at a time, including the short tail.
+        if output is None:
+            output = torch.empty((n, *hidden.shape[1:]), dtype=hidden.dtype, device="cpu")
+        output[start:end].copy_(hidden)
+        del hidden
 
-    return torch.cat(chunks, dim=0)
+    return output
 
 
 @torch.no_grad()

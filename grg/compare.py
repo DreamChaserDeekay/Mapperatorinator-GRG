@@ -31,9 +31,13 @@ def measure(args):
             out.mkdir()
             req = dict(audio=str(args.audio), out=str(out), model=args.model, keycount=keys,
                        difficulty=3.13, seed=seed, device=args.device, title="bench", artist="GRG")
+            if args.enable_blocks:
+                req["accelerate"] = True
             start = time.perf_counter()
             answer = generator.generate(req)
             seconds = time.perf_counter() - start
+            if args.enable_blocks and not answer.get("acceleration", {}).get("block_calls"):
+                raise RuntimeError("The worker did not use CPU block verification")
             if answer["device"] != args.device:
                 raise RuntimeError(f"Requested {args.device}, worker returned {answer['device']}")
             chart = Path(answer["osu"]).read_text(encoding="utf-8-sig")
@@ -58,9 +62,13 @@ def main():
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--cpu-blocks", action="store_true", help="Enable CPU acceleration on the candidate only")
+    parser.add_argument("--enable-blocks", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--src", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.cpu_blocks and args.device != "cpu":
+        parser.error("--cpu-blocks requires --device cpu")
     if args.rounds < 1 or args.threads < 1:
         parser.error("rounds and threads must be positive")
     args.audio, args.worker = args.audio.resolve(strict=True), args.worker.resolve(strict=True)
@@ -76,7 +84,8 @@ def main():
             for idx in ((1, 0) if rnd % 2 else (0, 1)):
                 report = Path(folder) / f"{rnd}-{idx}.json"
                 subprocess.run([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:],
-                                "--src", str(checkouts[idx]), "--report", str(report)],
+                                "--src", str(checkouts[idx]), "--report", str(report),
+                                *(["--enable-blocks"] if idx and args.cpu_blocks else [])],
                                check=True, stdout=sys.stderr)
                 pair[idx] = json.loads(report.read_text(encoding="utf-8"))
                 times[idx].append(sum(row["seconds"] for row in pair[idx] if not row["cold"]))

@@ -11,6 +11,11 @@ from .custom_transformers.configuration_varwhisper import VarWhisperConfig
 def _backbone_defaults(config_type, name):
     # Transformers also instantiates default configs when comparing generation
     # settings. Resolve each remote backbone once per process, never share edits.
+    if name in ("openai/whisper-base", "openai/whisper-small"):
+        try:
+            return config_type.from_pretrained(name, local_files_only=True)
+        except OSError:
+            pass  # The first run on an older installation may require a download.
     return config_type.from_pretrained(name)
 
 
