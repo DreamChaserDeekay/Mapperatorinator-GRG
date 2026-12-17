@@ -164,7 +164,7 @@ class Processor(object):
         self.grg_stats = getattr(args, "grg_stats", {})
         self.last_generation_stats: dict[str, float | int] | None = None
 
-    def model_generate(self, model_kwargs, **generate_kwargs: Any) -> Any:
+    def model_generate(self, model_kwargs, *, cpu_scratch=None, **generate_kwargs: Any) -> Any:
         generate_kwargs2 = generate_kwargs | dict(
             precision=self.precision,
             do_sample=self.do_sample,
@@ -187,8 +187,9 @@ class Processor(object):
         if self.grg_accelerate and self.model.device.type == "cpu" and not self.parallel:
             from .cpu_block import generate_cpu, supports
             if supports(self.model, model_kwargs, generate_kwargs2):
-                result, stats = generate_cpu(self.model, self.tokenizer, model_kwargs, generate_kwargs2)
-                for key in ("generated_tokens", "block_calls"):
+                result, stats = generate_cpu(self.model, self.tokenizer, model_kwargs, generate_kwargs2,
+                                             scratch=cpu_scratch)
+                for key in ("generated_tokens", "block_calls", "repeat_drafts"):
                     self.grg_stats[key] = self.grg_stats.get(key, 0) + stats[key]
                 return result, stats
         # Batch-1 requests with precomputed encoder outputs go through the fast
@@ -375,6 +376,8 @@ class Processor(object):
         else:
             song_positions = None
 
+        # Bound CPU scratch lifetime to this serial pass, never the worker or a CUDA graph.
+        cpu_scratch = {}
         # Precompute encoder outputs for all windows in one batched pass
         t0 = _time.perf_counter() if verbose or self.grg_accelerate else 0
         if verbose:
@@ -434,6 +437,9 @@ class Processor(object):
                         self.lookahead_max_time if trim_lookahead else self.miliseconds_per_sequence,
                         max_len, MILISECONDS_PER_STEP, keys=guide_keys, melody=self.melody,
                         density=self.density,
+                        draft_taps=(self.grg_accelerate and not self.types_first
+                                    and not isinstance(self.model, InferenceClient) and self.model.device.type == "cpu"
+                                    and self.num_beams == 1 and self.cfg_scale == 1),
                     )
                     if guide is not None and guide.cutoff is not None:
                         context["repeat_cutoff"] = guide.cutoff
@@ -448,6 +454,7 @@ class Processor(object):
                     lookback_time=self.lookback_time if trim_lookback else 0,
                     lookahead_time=self.lookahead_time if trim_lookahead else 0,
                     context_type=context["context_type"].value,
+                    cpu_scratch=cpu_scratch,
                     **({"repeat_guide": guide} if guide is not None else {}),
                 )
                 self._record_generation_stats(generation_stats)

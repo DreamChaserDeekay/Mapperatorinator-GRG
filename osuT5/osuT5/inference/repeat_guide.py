@@ -155,8 +155,43 @@ class _ManiaPrior:
         return scores
 
 
+def _tap_drafts(tokenizer, events, times, src, dst, duration, frame_ms, lo_ms, hi_ms, step_ms):
+    """Re-encode completed taps on the target window's time axis, never their logits."""
+    by_time = {}
+    zero = tokenizer.encode(Event(EventType.TIME_SHIFT, 0))
+    stop = tokenizer.event_end[EventType.TIME_SHIFT]
+    tail = None
+    for event, t in zip(events, times):
+        if event.type == EventType.TIME_SHIFT:
+            tail = None
+            offset = t - src + dst - frame_ms
+            if src - 25 <= t < src + duration - 25 and lo_ms <= offset < hi_ms:
+                tick = zero + int(offset // step_ms)
+                if zero <= tick < stop:
+                    tail = []
+        elif tail is not None:
+            if event.type not in (EventType.SNAPPING, EventType.MANIA_COLUMN, EventType.HITSOUND,
+                                   EventType.VOLUME, EventType.CIRCLE):
+                tail = None
+                continue
+            tail.append(tokenizer.encode(event))
+            if event.type == EventType.CIRCLE:
+                by_time.setdefault(tick, []).append(tail)
+                tail = None
+    # One note and a possible follow-up cover the compact decoder's short draft.
+    notes = [(tick, rank, row) for tick, group in by_time.items() for rank, row in enumerate(group)]
+    drafts = {}
+    for i, (tick, rank, row) in enumerate(notes):
+        if i + 1 < len(notes):
+            nxt, _, following = notes[i + 1]
+            if 0 <= nxt - tick <= 40:
+                row = [*row, nxt, *following]
+        drafts[tick, rank] = row
+    return drafts
+
+
 def repeat_guide(tokenizer, spans, events, times, frame_ms, lo_ms, hi_ms, prompt_len, step_ms,
-                 *, keys=0, melody=(), density=0.):
+                 *, keys=0, melody=(), density=0., draft_taps=False):
     """A soft reference only from committed groups and confident audio attacks."""
     if EventType.HOLD_NOTE not in tokenizer.event_start:
         return None
@@ -165,6 +200,7 @@ def repeat_guide(tokenizer, spans, events, times, frame_ms, lo_ms, hi_ms, prompt
     holds = [0.] * size
     cutoff = None
     chords, attacks, columns, upcoming, lead = [], [], [], [], []
+    drafts = {}
 
     def steps(offset):
         mid = int(offset // step_ms)
@@ -195,6 +231,9 @@ def repeat_guide(tokenizer, spans, events, times, frame_ms, lo_ms, hi_ms, prompt
         if len(taps) < 8:
             continue
         tap_run = len(long) <= len(taps) * .05
+        if draft_taps and tap_run:
+            drafts.update(_tap_drafts(tokenizer, events, times, src, dst, length, frame_ms,
+                                      lo_ms, hi_ms, step_ms))
         # A prior is a braking reference, not a hard note quota. Only temper
         # the extra chord mass when the source is already unusually dense.
         if 0 < density < 50 and keys in (4, 5, 6, 8):
@@ -260,7 +299,9 @@ def repeat_guide(tokenizer, spans, events, times, frame_ms, lo_ms, hi_ms, prompt
                 elif lead:
                     lead[idx] = (0., 0.)
     if columns or chords or any(holds):
-        return _ManiaPrior(tokenizer, prompt_len, holds, cutoff, columns, chords, attacks, upcoming, lead, step_ms)
+        prior = _ManiaPrior(tokenizer, prompt_len, holds, cutoff, columns, chords, attacks, upcoming, lead, step_ms)
+        prior.drafts = drafts
+        return prior
     return None
 
 

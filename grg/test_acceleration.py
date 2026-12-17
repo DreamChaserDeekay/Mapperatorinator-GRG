@@ -108,6 +108,32 @@ class DecodeTest(unittest.TestCase):
             self.assertTrue(torch.equal(trial, baseline))
             self.assertTrue(trial.shape[1] == 36 or trial[0, -1].item() == tok.eos_id)
 
+    def test_window_workspace_is_causal_and_never_replays_stale_keys(self):
+        torch.manual_seed(17)
+        model, tok, work = tiny_model(), tokenizer(), {}
+        previous = None
+        for index, length in enumerate((9, 4, 8, 3)):
+            kw = inputs()
+            kw["decoder_input_ids"] = kw["decoder_input_ids"][:, :length]
+            kw["decoder_attention_mask"] = kw["decoder_attention_mask"][:, :length]
+            torch.manual_seed(index)
+            fresh, _ = block.generate_cpu(model, tok, kw, options())
+            torch.manual_seed(index)
+            reused, _ = block.generate_cpu(model, tok, kw, options(), scratch=work)
+            self.assertTrue(torch.equal(fresh, reused))
+            if previous is not None:
+                self.assertIs(work["work"], previous)
+            previous = work["work"]
+            with torch.inference_mode():
+                previous.kv.fill_(torch.nan)
+                previous.ids.fill_(47)
+            self.assertTrue(torch.equal(fresh, reused))
+        for n in range(2, 7):
+            for pos in (1, 8, 36 - n):
+                causal = previous.causal(pos, n)
+                expected = torch.full((n, pos + n), -torch.inf).triu(pos + 1)
+                self.assertTrue(torch.equal(causal, expected))
+
     def test_accepted_draft_saves_calls_and_stops_at_eos(self):
         model, tok, kwargs = tiny_model(), tokenizer(), inputs()
         def next_type(ids, logits):
@@ -135,6 +161,31 @@ class DecodeTest(unittest.TestCase):
         d.add(1)
         self.assertEqual(d.guess(3), [])
 
+    def test_repeat_uses_only_the_aligned_tap_rank_and_never_commits_a_guess(self):
+        tok = tokenizer()
+        rows = {(9, 0): [26, 31, 41, 9, 26], (9, 1): [26, 33, 41]}
+        draft = block.HistoryDraft(tok, [1, 4, 25, 30, 41, 9, 26], rows)
+        self.assertEqual(draft.guess(3), [31, 41, 9])
+        for token in (32, 41, 9, 26):
+            draft.add(token)
+        self.assertEqual(draft.guess(3), [33, 41])
+        self.assertEqual(draft.guess(1), [33])
+        self.assertEqual(rows[(9, 1)], [26, 33, 41])
+        self.assertEqual(draft.history[-4:], [32, 41, 9, 26])
+        self.assertEqual(draft.guess(0), [])
+
+        torch.manual_seed(41)
+        model, kw = tiny_model(), inputs()
+        def reject(ids, logits):
+            logits.fill_(-torch.inf)
+            logits[:, tok.eos_id if ids.size(1) >= 27 else (9, 26, 32, 41)[(ids.size(1) - 9) % 4]] = 0.
+            return logits
+        reject.drafts = rows
+        proposed, stats = block.generate_cpu(model, tok, kw, options(do_sample=False, repeat_guide=reject))
+        normal, _ = block.generate_cpu(model, tok, kw, options(do_sample=False, repeat_guide=reject), width=0)
+        self.assertGreater(stats["repeat_drafts"], 0)
+        self.assertTrue(torch.equal(proposed, normal))
+
     def test_timing_context_only_changes_the_draft(self):
         tok = tokenizer()
         tok.event_start.update({E.SNAPPING: 30, E.BEAT: 82})
@@ -145,6 +196,31 @@ class DecodeTest(unittest.TestCase):
         self.assertEqual(d.guess(1), [32])
         self.assertEqual(d.history, [4, 31, 70, 14])
         self.assertEqual(d.guess(0), [])
+
+
+    def test_timing_guesses_follow_the_accepted_meter_and_stop_at_window_end(self):
+        tok = tokenizer()
+        tok.event_start.update({E.BEAT: 582, E.MEASURE: 583, E.TIMING_POINT: 584})
+        tok.event_end[E.TIME_SHIFT] = 159
+        draft = block.TimingDraft(tok, [1, 5, 583, 25, 582, 45, 582, 65, 583, 85, 582])
+        self.assertEqual(draft.guess(5), [105, 582, 125, 583, 145])
+        self.assertEqual(draft.guess(0), [])
+        draft.add(105)
+        self.assertEqual(draft.guess(6), [582, 125, 583, 145, 582])
+        draft.add(584)  # New timing point, never extrapolate across it.
+        self.assertEqual(draft.guess(5), [])
+        draft.add(119)
+        draft.add(582)
+        self.assertEqual(draft.guess(5), [133, 582, 147, 582])
+        draft.add(1)
+        self.assertEqual(draft.guess(5), [])
+
+    def test_irregular_timing_keeps_the_suffix_matcher(self):
+        tok = tokenizer()
+        tok.event_start.update({E.BEAT: 582, E.MEASURE: 583})
+        tok.event_end[E.TIME_SHIFT] = 500
+        draft = block.TimingDraft(tok, [1, 7, 583, 44, 582, 128, 582])
+        self.assertEqual(draft.guess(5), draft._local(5))
 
 
     def test_grid_rounding_resets_between_contexts(self):
@@ -160,12 +236,88 @@ class DecodeTest(unittest.TestCase):
 
 
 class EncoderCacheTest(unittest.TestCase):
-    def test_identity_audio_parameter_conditions_and_clear(self):
+    def _cpu_model(self):
         class Model(torch.nn.Linear):
             do_style_embed = do_difficulty_embed = do_mapper_embed = do_song_position_embed = False
             device, dtype = torch.device("cpu"), torch.float32
         model = Model(2, 2).eval()
         self.addCleanup(cache.clear_encoder_cache, model)
+        return model
+
+    def test_lru_eviction_and_shared_byte_ceiling(self):
+        model = self._cpu_model()
+        def run(i):
+            return cache.cached_encode(model, torch.full((2, 4), float(i)), {}, None, batch_size=2)
+        with patch.object(cache.server, "precompute_encoder_outputs",
+                          side_effect=lambda *_a, **_k: torch.zeros(10)[:1]) as encode:
+            with patch.object(cache, "_MAX_SONGS", 2):
+                a = run(1)
+                run(2)
+                self.assertIs(run(1), a)
+                run(3)
+                self.assertIs(run(1), a)
+                run(2)
+                self.assertEqual(encode.call_count, 4)
+            cache.clear_encoder_cache(model)
+            # Two 4-byte views retain 80 bytes. With room for only one storage, A is evicted.
+            with patch.object(cache, "_LIMIT", 64):
+                run(1)
+                run(2)
+                run(1)
+                self.assertEqual(encode.call_count, 7)
+
+    def test_swapping_only_the_output_head_does_not_reencode_the_song(self):
+        model = self._cpu_model()
+        model.spectrogram = torch.nn.Linear(2, 2)
+        model.transformer = torch.nn.Module()
+        model.transformer.model = torch.nn.Module()
+        model.transformer.model.encoder = torch.nn.Linear(2, 2)
+        model.project_encoder_input = True
+        model.encoder_embedder = torch.nn.Linear(2, 2)
+        frames = torch.randn(2, 4)
+        def run():
+            cache.cached_encode(model, frames, {}, None, batch_size=2)
+        with patch.object(cache.server, "precompute_encoder_outputs", return_value=torch.zeros(1)) as encode:
+            run()
+            model.transformer.proj_out = torch.nn.Linear(2, 3)
+            run()
+            self.assertEqual(encode.call_count, 1)
+            for part in (model.encoder_embedder, model.transformer.model.encoder, model.spectrogram):
+                with torch.no_grad():
+                    part.weight.mul_(.5)
+                run()
+            self.assertEqual(encode.call_count, 4)
+
+    def test_thread_limit_restored_on_hit_miss_failure_and_changed_budget(self):
+        model = self._cpu_model()
+        frames = torch.zeros(2, 4)
+        threads = [4]
+        def set_threads(n):
+            threads.append(n)
+        seen = []
+        def encode(*args, **kwargs):
+            seen.append(threads[-1])
+            return torch.zeros(1)
+        def run():
+            cache.cached_encode(model, frames, {}, None, batch_size=2)
+        with patch.object(torch, "set_num_threads", set_threads), patch.object(
+                torch, "get_num_threads", lambda: threads[-1]), patch.object(
+                cache.server, "precompute_encoder_outputs", side_effect=encode) as mock:
+            model._grg_encoder_threads = 8
+            run()
+            run()
+            self.assertEqual(threads, [4, 8, 4])
+            model._grg_encoder_threads = 6
+            run()
+            self.assertEqual(seen, [8, 6])
+            frames.add_(1)
+            mock.side_effect = ValueError("bad window")
+            with self.assertRaisesRegex(ValueError, "bad window"):
+                run()
+            self.assertEqual(threads, [4, 8, 4, 6, 4, 6, 4])
+
+    def test_identity_audio_parameter_conditions_and_clear(self):
+        model = self._cpu_model()
         frames = torch.arange(36.).unfold(0, 8, 4)
         with patch.object(cache.server, "precompute_encoder_outputs", return_value=torch.zeros(8, 2)) as encode:
             def run(f=frames, batch=4):
@@ -236,6 +388,29 @@ class CueTest(unittest.TestCase):
         torch.testing.assert_close(apply(history, here=80), plain)
         torch.testing.assert_close(apply([24, 257, 261, 270, 44, 257]), apply(history))
         self.assertEqual(apply([24, 261, 270, 44, 260, 270, 44]).abs().sum(), 0)
+
+    def test_only_past_verified_phrases_offer_tap_drafts_and_logits_stay_the_same(self):
+        tok = tokenizer()
+        tok.event_end[E.TIME_SHIFT] = 255
+        tok.event_start.update({E.MANIA_COLUMN: 260, E.CIRCLE: 270, E.HOLD_NOTE: 271, E.SNAPPING: 256})
+        tok.encode = lambda e: tok.event_start[e.type] + (e.value or 0)
+        events, times = [], []
+        for i in range(12):
+            t = 105 + i * 100
+            events.extend([Event(E.TIME_SHIFT, t), Event(E.SNAPPING, 1), Event(E.MANIA_COLUMN, i % 4), Event(E.CIRCLE)])
+            times.extend([t] * 4)
+        def prior(start=0, confidence=.85, enabled=True):
+            spans = [dict(sourceMs=start, targetMs=4000, durationMs=2000, confidence=confidence)]
+            return repeat_guide(tok, spans, events, times, 4000, 0, 2000, 2, 10,
+                                keys=4, density=8., draft_taps=enabled)
+        origin = prior(enabled=False)
+        current = prior()
+        self.assertIsNone(prior(start=3000))
+        self.assertIsNone(prior(confidence=.69))
+        self.assertEqual(origin.drafts, {})
+        self.assertEqual(current.drafts[(14, 0)][:5], [257, 260, 270, 24, 257])
+        ids = torch.tensor([[1, 2, 14, 257, 260, 270]])
+        self.assertTrue(torch.equal(origin(ids, torch.zeros(1, 280)), current(ids, torch.zeros(1, 280))))
 
     def test_pulse_prediction_is_reserved_for_fast_wide_tap_runs(self):
         tok = tokenizer()

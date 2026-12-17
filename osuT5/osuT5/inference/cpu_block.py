@@ -19,7 +19,9 @@ from .server import _build_generation_stats, build_logits_processors, get_eos_to
 class HistoryDraft:
     """Predict a suffix by finding a recent match in the accepted prompt."""
 
-    def __init__(self, tokenizer, prompt):
+    def __init__(self, tokenizer, prompt, drafts=None):
+        self.drafts = drafts
+        self.references = 0
         self.start = tokenizer.event_start[EventType.TIME_SHIFT]
         self.end = tokenizer.event_end[EventType.TIME_SHIFT]
         self.boundaries = {tokenizer.sos_id, *tokenizer.context_sos.values()}
@@ -77,6 +79,35 @@ class HistoryDraft:
         self.tail = (*self.tail[-7:], key)
 
     def guess(self, limit):
+        local = self._local(limit)
+        if not self.drafts or limit <= 0 or not self.times or self.times[-1] is None:
+            return local
+        # A second occurrence can change chord size. Use only the matching
+        # ordinal in the same attack, within one 10 ms rounding step.
+        tick = self.times[-1]
+        i = len(self.history) - 1
+        while i >= 0 and not self.start <= self.history[i] < self.end:
+            i -= 1
+        used = len(self.history) - i - 1
+        if i < 0 or used > 5:
+            return local
+        rank = sum(abs(t - tick) <= 1 for t in self.history[max(0, i - 24):i]
+                   if self.start <= t < self.end)
+        for ref in (tick, tick - 1, tick + 1):
+            row = self.drafts.get((ref, rank))
+            if row and used < len(row):
+                self.references += 1
+                proposed = row[used:used + limit]
+                if self.snap and self.snap_start <= proposed[0] < self.snap_end and local:
+                    proposed[0] = local[0]
+                for j in range(min(len(local), len(proposed))):
+                    if (self.start <= proposed[j] < self.end and self.start <= local[j] < self.end
+                            and abs(proposed[j] - local[j]) <= 1):
+                        proposed[j] = local[j]
+                return proposed
+        return local
+
+    def _local(self, limit):
         if limit <= 0 or not self.history:
             return []
         last = self.times[-1]
@@ -105,10 +136,97 @@ class HistoryDraft:
         return []
 
 
+class TimingDraft(HistoryDraft):
+    """Propose a regular beat continuation. The TIMING model still checks every token."""
+
+    def __init__(self, tokenizer, prompt):
+        super().__init__(tokenizer, prompt)
+        self.types = tuple(tokenizer.event_start.get(kind) for kind in
+                           (EventType.BEAT, EventType.MEASURE, EventType.TIMING_POINT))
+
+    def guess(self, limit):
+        if limit <= 0 or not self.history:
+            return []
+        beat, measure, change = self.types
+        seq = self.history
+        partial = self.start <= seq[-1] < self.end
+        if beat is None or measure is None or (not partial and seq[-1] not in self.types):
+            return self._local(limit)
+
+        # Only read the accepted tail. A BPM change or an irregular beat gap
+        # falls back to the suffix matcher. No analysis grid is assumed here.
+        ticks, bars = [], []
+        for i in range(len(seq) - 1 - int(partial), 0, -2):
+            if seq[i] not in self.types or not self.start <= seq[i - 1] < self.end:
+                break
+            if seq[i] != beat:
+                bars.append(len(ticks))
+            ticks.append(seq[i - 1])
+            if seq[i] == change or len(ticks) >= 24:
+                break
+        if not ticks:
+            return self._local(limit)
+        period = bars[1] - bars[0] if len(bars) > 1 else 4
+
+        def kind(step):
+            return measure if bars and 2 <= period <= 8 and (bars[0] + step) % period == 0 else beat
+
+        proposed = [kind(1)] if partial else []
+        if partial:
+            ticks.insert(0, seq[-1])
+        n = len(ticks)
+        if n < 2:
+            return proposed
+        gaps = [a - b for a, b in zip(ticks, ticks[1:])]
+        if min(gaps) < 12 or max(gaps) > 128 or max(gaps) - min(gaps) > 5:
+            return self._local(limit)
+
+        # Fit a line to quantized 10 ms ticks instead of repeating one rounded interval.
+        center = (n - 1) / 2
+        slope = sum((center - i) * t for i, t in enumerate(ticks)) * 12 / (n * (n * n - 1))
+        origin = sum(ticks) / n + center * slope
+        step = 1
+        while len(proposed) < limit:
+            tick = round(origin + slope * step)
+            if not self.start <= tick < self.end:
+                break
+            proposed.extend((tick, kind(step + int(partial))))
+            step += 1
+        return proposed[:limit]
+
+
+class _Workspace:
+    """One sequential song pass owns this storage. Each window refills its prefix."""
+
+    def __init__(self, model, capacity, width):
+        self.model = model
+        self.capacity = capacity
+        self.width = width
+        layers = model.transformer.model.decoder.layers
+        attn = layers[0].self_attn
+        emb = model.decoder_embedder.weight
+        self.ids = torch.empty(1, capacity, dtype=torch.long)
+        self.kv = emb.new_empty(len(layers), 2, 1, attn.num_heads, capacity, attn.head_dim)
+        positions = torch.arange(capacity)[None, :]
+        self.rot = [v[:, None] for v in attn.rotary_emb(emb, position_ids=positions)]
+        # Sliding view of an additive causal mask. No quadratic allocation,
+        # and no per-layer conversion from a freshly allocated boolean mask.
+        rows = min(capacity, 16, width + 1)
+        self.mask = emb.new_full((rows, capacity + rows - 1), -torch.inf).triu_(capacity)
+
+    def causal(self, pos, n):
+        if not pos or n == 1:
+            return None
+        if n > self.mask.size(0):
+            return torch.ones(n, pos + n, dtype=torch.bool).tril_(pos)
+        start = self.capacity - 1 - pos
+        return self.mask[:n, start:start + pos + n]
+
+
 class CPUBlock:
     """Forward a prompt or a short continuation using the loaded model's weights."""
 
-    def __init__(self, model, enc, max_len):
+    def __init__(self, model, enc, max_len, workspace=None):
         base = model.transformer
         dec = base.model.decoder
         self.emb = model.decoder_embedder.weight
@@ -116,12 +234,12 @@ class CPUBlock:
         attn = dec.layers[0].self_attn
         self.h = attn.num_heads
         self.q = attn.head_dim
-        positions = torch.arange(max_len)[None, :]
-        self.rot = [v[:, None] for v in attn.rotary_emb(self.emb, position_ids=positions)]
+        self.workspace = workspace if workspace is not None else _Workspace(model, max_len, 5)
+        self.rot = self.workspace.rot
         self.norm = dec.layer_norm.weight
         self.proj = base.proj_out
         self.blocks = []
-        kv = self.emb.new_empty(len(dec.layers), 2, 1, self.h, max_len, self.q)
+        kv = self.workspace.kv
         for i, layer in enumerate(dec.layers):
             a, c = layer.self_attn, layer.cross_attn
             ek, ev = c.Wkv(enc).view(1, -1, 2, self.h, self.q).transpose(1, 3).unbind(2)
@@ -136,7 +254,7 @@ class CPUBlock:
         width = self.d
         x = F.embedding(ids, self.emb)
         cos, sin = [v[:, :, pos:end, :] for v in self.rot]
-        mask = torch.ones(n, end, dtype=torch.bool).tril(pos) if n > 1 and pos else None
+        mask = self.workspace.causal(pos, n)
         for ns, qkv, so, nc, cq, co, nf, fc1, fc2, ek, ev, sk, sv in self.blocks:
             q, k, v = qkv(F.rms_norm(x, (width,), ns)).view(1, n, 3, self.h, self.q).transpose(1, 3).unbind(2)
             a, b = q.chunk(2, -1)
@@ -182,7 +300,7 @@ def supports(model, kwargs, opts):
 
 
 @torch.inference_mode()
-def generate_cpu(model, tokenizer, kwargs, opts, width=5):
+def generate_cpu(model, tokenizer, kwargs, opts, width=5, *, scratch=None):
     started = time.perf_counter()
     cap = opts["max_length"]
     sample = opts["do_sample"]
@@ -200,10 +318,19 @@ def generate_cpu(model, tokenizer, kwargs, opts, width=5):
     if sample and opts["top_p"] < 1:
         rules.append(TopPLogitsWarper(opts["top_p"]))
     prompt = kwargs["decoder_input_ids"]
-    draft = HistoryDraft(tokenizer, prompt[0].tolist())
-    cpu = CPUBlock(model, kwargs["encoder_outputs"], cap)
+    if ctx and ContextType(ctx) == ContextType.TIMING:
+        draft = TimingDraft(tokenizer, prompt[0].tolist())
+    else:
+        draft = HistoryDraft(tokenizer, prompt[0].tolist(), getattr(opts.get("repeat_guide"), "drafts", None))
+    work = scratch.get("work") if scratch is not None else None
+    if work is None or work.model is not model or work.capacity != cap or work.width != width:
+        work = _Workspace(model, cap, width)
+        if scratch is not None:
+            scratch["work"] = work
+    cpu = CPUBlock(model, kwargs["encoder_outputs"], cap, work)
     length = prompt.shape[1]
-    buf = torch.empty(1, cap, dtype=torch.long)
+    buf = work.ids
+    host = buf.numpy()[0]
     buf[:, :length] = prompt
     logits = cpu.forward(prompt, 0, last=True)
     guessed = []
@@ -216,7 +343,7 @@ def generate_cpu(model, tokenizer, kwargs, opts, width=5):
             for rule in rules:
                 scores = rule(history, scores)
             token = (torch.multinomial(F.softmax(scores, dim=-1), 1) if sample else scores.argmax(-1)).item()
-            buf[0, length] = token
+            host[length] = token
             length += 1
             if token in eos or length == cap:
                 done = True
@@ -228,10 +355,11 @@ def generate_cpu(model, tokenizer, kwargs, opts, width=5):
             break
         guessed = draft.guess(min(width, cap - length - 1))
         if guessed:
-            buf[0, length:length+len(guessed)] = torch.as_tensor(guessed)
+            host[length:length+len(guessed)] = guessed
         logits = cpu.forward(buf[:, length-1:length+len(guessed)], length-1)
         calls += 1
     result = buf[:, :length].clone()
     stats = _build_generation_stats(result, kwargs, tokenizer.pad_id, time.perf_counter() - started)
     stats["block_calls"] = calls
+    stats["repeat_drafts"] = draft.references
     return result, stats

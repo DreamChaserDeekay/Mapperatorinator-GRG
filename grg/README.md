@@ -34,11 +34,28 @@ model, logits processors and sampler. A rejected suffix is overwritten
 before reuse. Floating point differences between kernel shapes can change
 a sampled map, so compare quality as well as throughput.
 
-The optional encoder cache holds one contiguous result of at most 256 MiB
-in process memory. It requires an unconditional encoder. A key includes the
-waveform windows, model identity and tensor versions, batch size, device,
-precision and thread settings. Changing any of these or calling
-`clear_decoder_cache(model)` invalidates reuse.
+The serial decoder reuses rotary tables, token and key/value storage, and a
+sliding causal mask for one pass. The next window replaces the active prefix.
+Verified tap passages can propose the corresponding token suffix from the
+first occurrence, aligned by tick and chord rank. A separate TIMING draft
+extrapolates the accepted beat positions and meter. It stops extrapolation
+on a timing change or irregular gaps. Both paths still verify every sample.
+The optional `repeat_drafts` counter counts proposals, including rejected ones.
+
+The CPU cache holds up to three unconditional encoder results in LRU order.
+The shared limit is 256 MiB of retained tensor storage. Entries use the audio
+windows, model identity, input projection, spectrogram and encoder tensor
+versions, batch size, precision and encoder thread count. Changing only the
+mania output projection leaves the audio encoder reusable. For other layouts
+the key includes all model tensors. `clear_decoder_cache(model)` evicts that
+model's entries.
+
+GRG's serial CPU worker can set `model._grg_encoder_threads` to run an
+eligible cache miss with a higher thread count. This temporarily changes
+process-wide PyTorch settings and restores the original value even on failure.
+Leave the attribute unset for concurrent inference. Per-request stats report
+`encoder_hit` on a hit and the encoder and decoder thread counts on a miss.
+Changing thread counts can change floating point results.
 
 Two independent controls modify mania logits in the sequential time-first
 path. They accept audio analysis and the current generated prefix only.
