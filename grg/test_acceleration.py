@@ -235,6 +235,50 @@ class DecodeTest(unittest.TestCase):
         self.assertEqual(d.guess(5), [])
 
 
+class BucketCarryTest(unittest.TestCase):
+    """A CUDA window that fills its static-cache bucket goes on in a larger one
+    (compiled_decode._carry_cache) instead of starting over: the positions it
+    filled are copied, and the cross-attention keys and values unless the two
+    buckets share one cross-attention cache (as compiled_decode's do)."""
+
+    @staticmethod
+    def _cache(length, cross=None):
+        def layer(n):
+            return SimpleNamespace(keys=torch.zeros(1, 2, n, 3), values=torch.zeros(1, 2, n, 3))
+        return SimpleNamespace(self_attention_cache=SimpleNamespace(layers=[layer(length), layer(length)]),
+                               cross_attention_cache=cross or SimpleNamespace(layers=[layer(5), layer(5)]),
+                               is_updated={0: False, 1: False})
+
+    def test_filled_positions_and_cross_attention_move_to_the_larger_bucket(self):
+        from osuT5.osuT5.inference import compiled_decode as cd
+        src = self._cache(4)
+        for layer in src.self_attention_cache.layers + src.cross_attention_cache.layers:
+            layer.keys.normal_()
+            layer.values.normal_()
+        dst = self._cache(8)
+        cd._carry_cache(src, dst, 3)
+        for s, d in zip(src.self_attention_cache.layers, dst.self_attention_cache.layers):
+            self.assertTrue(torch.equal(d.keys[:, :, :3], s.keys[:, :, :3]))
+            self.assertTrue(torch.equal(d.values[:, :, :3], s.values[:, :, :3]))
+            self.assertFalse(d.keys[:, :, 3:].any() or d.values[:, :, 3:].any())
+        for s, d in zip(src.cross_attention_cache.layers, dst.cross_attention_cache.layers):
+            self.assertTrue(torch.equal(d.keys, s.keys) and torch.equal(d.values, s.values))
+        self.assertEqual(dst.is_updated, {0: True, 1: True})
+        shared = self._cache(8, cross=src.cross_attention_cache)
+        before = [layer.keys.clone() for layer in src.cross_attention_cache.layers]
+        cd._carry_cache(src, shared, 4)
+        self.assertTrue(all(torch.equal(b, layer.keys) for b, layer in zip(before, src.cross_attention_cache.layers)))
+        self.assertTrue(torch.equal(shared.self_attention_cache.layers[1].values[:, :, :4],
+                                    src.self_attention_cache.layers[1].values))
+
+    def test_a_bucket_grows_to_the_next_one_with_headroom(self):
+        from osuT5.osuT5.inference import compiled_decode as cd
+        # a window stopped at 768 with the model's 2560 cap: 768 + 384 headroom fits 1280
+        self.assertEqual(cd._bucket_ceil(min(768 + cd._GEN_HEADROOM, 2560), 2560), 1280)
+        self.assertEqual(cd._bucket_ceil(min(2300 + cd._GEN_HEADROOM, 2560), 2560), 2560)
+        self.assertEqual(cd._bucket_ceil(min(400 + cd._GEN_HEADROOM, 900), 2560), 1024)
+
+
 class EncoderCacheTest(unittest.TestCase):
     def _cpu_model(self):
         class Model(torch.nn.Linear):
@@ -287,6 +331,70 @@ class EncoderCacheTest(unittest.TestCase):
                     part.weight.mul_(.5)
                 run()
             self.assertEqual(encode.call_count, 4)
+
+    def test_cuda_model_reuses_cpu_held_outputs_keyed_by_its_fp32_encoder(self):
+        """A CUDA worker model (its tensors are irrelevant here) keeps its results in
+        CPU memory. The fp32 encoder that runs (_grg_encoder32, outside the module
+        tree) is what the key reads, and having one keys apart from not having one."""
+        model = self._cpu_model()
+        model.device = torch.device("cuda")
+        model.spectrogram = torch.nn.Linear(2, 2)
+        model.transformer = torch.nn.Module()
+        model.transformer.model = torch.nn.Module()
+        model.transformer.model.encoder = torch.nn.Identity()
+        model.project_encoder_input = False
+        encoder32 = torch.nn.Linear(2, 2)
+        frames = torch.randn(3, 4)
+        def run():
+            return cache.cached_encode(model, frames, {}, None, batch_size=2)
+        with patch.object(cache.server, "precompute_encoder_outputs", return_value=torch.zeros(3, 2)) as encode:
+            run()
+            self.assertIs(run(), run())
+            self.assertEqual(encode.call_count, 1)
+            object.__setattr__(model, "_grg_encoder32", encoder32)
+            run()
+            run()
+            self.assertEqual(encode.call_count, 2)
+            with torch.no_grad():
+                encoder32.weight.mul_(.5)
+            run()
+            self.assertEqual(encode.call_count, 3)
+            # threads do not key a GPU's results
+            model._grg_encoder_threads = 3
+            run()
+            self.assertEqual(encode.call_count, 3)
+
+    def test_a_small_gpu_caps_the_encoder_batch_the_same_way_every_time(self):
+        """A 6 GB card runs four windows at a time (more spilled into system memory),
+        8-11 GB eight; a larger card, a CPU model or GRG_ENCODER_BATCH as asked. The
+        batch is part of the key, so a song encoded twice is found again."""
+        model = self._cpu_model()
+        self.assertEqual(cache.encoder_batch(model, 16), 16)
+        model.device = torch.device("cuda")
+        for gib, batch in ((6, 4), (8, 8), (11, 8), (24, 16)):
+            with patch.object(cache.torch.cuda, "get_device_properties",
+                              return_value=SimpleNamespace(total_memory=gib * 1024**3 - 1)):
+                self.assertEqual(cache.encoder_batch(model, 16), batch)
+                self.assertEqual(cache.encoder_batch(model, 2), 2)
+                with patch.dict(cache.os.environ, {"GRG_ENCODER_BATCH": "3"}):
+                    self.assertEqual(cache.encoder_batch(model, 16), 3)
+        model.spectrogram = torch.nn.Linear(2, 2)
+        model.transformer = torch.nn.Module()
+        model.transformer.model = torch.nn.Module()
+        model.transformer.model.encoder = torch.nn.Identity()
+        model.project_encoder_input = False
+        frames = torch.randn(9, 4)
+        stats = {}
+        with patch.object(cache.torch.cuda, "get_device_properties", return_value=SimpleNamespace(total_memory=6 * 1024**3)), \
+                patch.object(cache.torch.cuda, "empty_cache") as release, \
+                patch.object(cache.server, "precompute_encoder_outputs", return_value=torch.zeros(9, 2)) as encode:
+            cache.cached_encode(model, frames, {}, None, batch_size=16, stats=stats)
+            cache.cached_encode(model, frames, {}, None, batch_size=16, stats=stats)
+        self.assertEqual(encode.call_count, 1)
+        self.assertEqual(encode.call_args.kwargs["batch_size"], 4)
+        self.assertEqual(stats["encoder_batch"], 4)
+        self.assertTrue(stats["encoder_hit"])
+        release.assert_called_once()
 
     def test_thread_limit_restored_on_hit_miss_failure_and_changed_budget(self):
         model = self._cpu_model()

@@ -34,6 +34,12 @@ class CaptureError(RuntimeError):
     """CUDA graph capture failed (unsupported GPU/backend or model architecture)."""
 
 
+class NonFiniteLogits(RuntimeError):
+    """A window's sampling distribution held NaN (non-finite or fully masked logits),
+    which torch.multinomial refuses. Raised once the window ends; a fp16 caller can
+    make the request again in fp32."""
+
+
 # Opt-in stage timings (GRG_PROFILE=1). Every lap synchronizes the device
 # first, so a profiled decode runs slower than an ordinary one; compare the
 # shares, not the totals. The worker resets and reads this per request.
@@ -243,15 +249,20 @@ class CUDAGraphDecoder:
 # Module-level cache of (decoder, cache) keyed by (model, batch_size, cfg, cache_len)
 # so one graph is captured per cache-length bucket and reused across windows.
 _decoder_cache = {}
+# The cross-attention keys and values are encoder-length (max_source_positions)
+# whatever the bucket, and only one window decodes at a time: every bucket of a
+# (model, batch_size, cfg) shares one cross-attention cache instead of holding its own.
+_cross_caches = {}
 
 
 def clear_decoder_cache(model):
     """Drop graphs retaining this model before a worker swaps adapters (upstream 517f632)."""
     from .encoder_cache import clear_encoder_cache
     clear_encoder_cache(model)
-    for key in list(_decoder_cache):
-        if key[0] == id(model):
-            del _decoder_cache[key]
+    for store in (_decoder_cache, _cross_caches):
+        for key in list(store):
+            if key[0] == id(model):
+                del store[key]
 
 
 # Decoder self-attention cache-length buckets. A static cache attends over its
@@ -283,11 +294,18 @@ def _bucket_ceil(need, model_max):
     return model_max
 
 
-def _get_decoder(model, batch_size, cfg_scale, enc_shape, dtype, cache_len):
+def _get_decoder(model, batch_size, cfg_scale, enc_shape, dtype, cache_len, enc_hidden=None):
     key = (id(model), batch_size, cfg_scale, cache_len)
     if key not in _decoder_cache:
         cache = get_cache(model, batch_size, 1, cfg_scale, max_cache_len=cache_len)
+        shared = _cross_caches.setdefault(key[:3], cache.cross_attention_cache)
+        cache.cross_attention_cache = shared
         decoder = CUDAGraphDecoder(model, batch_size, enc_shape, dtype)
+        if enc_hidden is not None:
+            # The first warmup forward writes the shared cross-attention cache from
+            # this state: the current window's own keys and values, so a bucket
+            # captured mid-window (see _carry_cache) leaves them as they were.
+            decoder.set_encoder_hidden(enc_hidden)
         try:
             decoder.capture(cache)
         except Exception as e:
@@ -309,6 +327,25 @@ def _reset_cache(cache):
     window's encoder outputs — producing garbage logits.
     """
     cache.reset()
+
+
+def _carry_cache(src, dst, length):
+    """Move a window that filled its bucket into a larger one.
+
+    The first ``length`` self-attention positions are copied in place (the
+    destination graph reads these buffers; the cross-attention keys and values
+    too, unless the two buckets share them), so decoding continues where it
+    stopped instead of starting the window over.
+    """
+    for s, d in zip(src.self_attention_cache.layers, dst.self_attention_cache.layers):
+        d.keys[:, :, :length].copy_(s.keys[:, :, :length])
+        d.values[:, :, :length].copy_(s.values[:, :, :length])
+    if dst.cross_attention_cache is not src.cross_attention_cache:
+        for s, d in zip(src.cross_attention_cache.layers, dst.cross_attention_cache.layers):
+            d.keys.copy_(s.keys)
+            d.values.copy_(s.values)
+    for layer in dst.is_updated:
+        dst.is_updated[layer] = True
 
 
 # Set on the first capture failure (e.g. a CUDA-like backend without working
@@ -409,53 +446,73 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     hard_cap = min(max_length, model_max)
     laps = _Laps(device)
 
-    def _run_window(cache_len):
+    def _run_window(cache_len, resume=None):
         """Prefill + captured decode with a given static-cache length.
 
-        Returns (generated_tokens, truncated) where ``truncated`` means the loop
-        stopped because it filled the cache (``win_max``) rather than emitting EOS.
-        A static cache attends over its full length every step, so a right-sized
-        cache is cheaper; we start small and only grow on truncation (below).
+        Returns (generated_tokens, truncated, state) where ``truncated`` means the
+        loop stopped because it filled the cache (``win_max``) rather than emitting
+        EOS. A static cache attends over its full length every step, so a
+        right-sized cache is cheaper; we start small and only grow on truncation.
+        ``state`` lets a larger bucket carry on from where this one stopped:
+        passed back as ``resume``, its keys and values are copied over and
+        decoding continues from the logits already computed, instead of the
+        window being generated again from its prompt.
         """
         win_max = min(hard_cap, cache_len)
         laps.start()
         captured = (id(model), eff_batch, cfg_scale, cache_len) not in _decoder_cache
         decoder, cache = _get_decoder(model, eff_batch, cfg_scale, enc_hidden.shape,
-                                      model.dtype, cache_len)
+                                      model.dtype, cache_len, enc_hidden)
         if captured:
             laps.lap("capture")
             laps.count("captures")
-        _reset_cache(cache)                    # fresh generation for this window
+        if resume is None:
+            _reset_cache(cache)                # fresh generation for this window
+        else:
+            # Keep the shared cross-attention keys and values this window holds.
+            cache.self_attention_cache.reset()
         decoder.set_encoder_hidden(enc_hidden)  # write this window's encoder state
-        if mono_mask is not None:
-            mono_mask.init_from_prompt(decoder_input_ids)  # reset per (re)attempt
 
-        # 1. PREFILL (eager) — process the whole prompt, fill the cache. Must use
-        # the SAME cache object the graph references so decode steps see it.
-        cache_position = torch.arange(prompt_len, device=device)
-        prefill_inputs = model.prepare_inputs_for_generation(
-            decoder_input_ids,
-            past_key_values=cache,
-            use_cache=True,
-            encoder_outputs=encoder_outputs,
-            decoder_attention_mask=decoder_attention_mask,
-            negative_prompt=negative_prompt,
-            negative_prompt_attention_mask=negative_prompt_attention_mask,
-            cache_position=cache_position,
-        )
-        prefill_out = model(**prefill_inputs)
-        last_logits = prefill_out.logits[:, -1, :].float()  # (B, vocab)
-        laps.lap("prefill")
+        if resume is None:
+            if mono_mask is not None:
+                mono_mask.init_from_prompt(decoder_input_ids)  # reset per window
+
+            # 1. PREFILL (eager) — process the whole prompt, fill the cache. Must use
+            # the SAME cache object the graph references so decode steps see it.
+            cache_position = torch.arange(prompt_len, device=device)
+            prefill_inputs = model.prepare_inputs_for_generation(
+                decoder_input_ids,
+                past_key_values=cache,
+                use_cache=True,
+                encoder_outputs=encoder_outputs,
+                decoder_attention_mask=decoder_attention_mask,
+                negative_prompt=negative_prompt,
+                negative_prompt_attention_mask=negative_prompt_attention_mask,
+                cache_position=cache_position,
+            )
+            prefill_out = model(**prefill_inputs)
+            last_logits = prefill_out.logits[:, -1, :].float()  # (B, vocab)
+            laps.lap("prefill")
+            cur_len = prompt_len
+            generated = []
+        else:
+            src_cache, cur_len, last_logits, src_ids, generated = resume
+            _carry_cache(src_cache, cache, cur_len)
+            laps.lap("carry")
+            laps.count("carries")
 
         # Preallocated id buffer: O(1) append + O(1) view of the sequence so far,
         # replacing the per-step growing torch.cat (O(T^2)/window). Processors that
         # still need history (types_first) read a cheap slice view.
         id_buffer = torch.empty((b0, win_max), dtype=torch.long, device="cpu" if host_history else device)
-        id_buffer[:, :prompt_len] = decoder_input_ids
+        if resume is None:
+            id_buffer[:, :prompt_len] = decoder_input_ids
+        else:
+            id_buffer[:, :cur_len] = src_ids[:, :cur_len]
 
-        generated = []
-        cur_len = prompt_len
+        first = len(generated)
         truncated = True
+        bad = torch.zeros((), dtype=torch.bool, device=device)
         # 2. DECODE LOOP — `last_logits` holds the logits for the current position
         # (prefill output on entry, else the previous replay). Sample, check EOS,
         # then replay for the next position. The EOS token is kept (appended) so
@@ -468,7 +525,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
             # Temperature is already applied by logits_processor_list, so _sample
             # must NOT re-apply it — pass 1.0. It still handles top-p / top-k, which
             # the processor list omits (matching model.generate's sampling step).
-            next_token = _sample(proc_logits, do_sample, top_p, top_k, 1.0)
+            next_token = _sample(proc_logits, do_sample, top_p, top_k, 1.0, bad)
             laps.lap("sample")
 
             if host_history:
@@ -490,24 +547,34 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
                               torch.tensor([cur_len - 1], device=device, dtype=torch.long))
             last_logits = decoder.replay(next_token, cache_position)
             laps.lap("replay")
-        laps.count("tokens", len(generated))
+        laps.count("tokens", len(generated) - first)
+        laps.count(f"tokensAt{cache_len}", len(generated) - first)
         laps.count("windows")
-        return generated, truncated
+        if bad.item():
+            raise NonFiniteLogits("probability tensor contains either `inf`, `nan` or element < 0 "
+                                  f"(a {model.dtype} decoder window, {len(generated)} tokens)")
+        return generated, truncated, (cache, cur_len, last_logits, id_buffer, generated)
 
     start_time = time.perf_counter()
     try:
         # Start with a small bucket sized for the common short-generation case.
         cache_len = _pick_bucket(prompt_len, model_max)
-        generated, truncated = _run_window(cache_len)
-        # If the window filled its bucket without hitting EOS while the model was still
-        # allowed to generate (bucket < hard_cap), the bucket was too small and we'd
-        # otherwise emit a truncated sequence (seen with small lookahead, where windows
-        # generate far more than the default headroom). Retry once with a cache big
-        # enough for the full budget so compiled output matches the non-compiled path.
-        if truncated and cache_len < hard_cap:
-            laps.count("bucket_retries")
-            cache_len = _bucket_ceil(hard_cap, model_max)
-            generated, truncated = _run_window(cache_len)
+        generated, truncated, state = _run_window(cache_len)
+        # A window that filled its bucket without hitting EOS while the model was still
+        # allowed to generate (bucket < hard_cap) would otherwise end truncated. It
+        # moves on to a larger bucket — the next one with generation headroom past
+        # where it stopped — carrying its keys and values over, so the output is the
+        # one a single large cache would give and nothing is generated twice.
+        # GRG_BUCKET_RESTART=1 restores the old restart in the largest bucket.
+        if os.environ.get("GRG_BUCKET_RESTART") == "1":
+            if truncated and cache_len < hard_cap:
+                laps.count("bucket_retries")
+                cache_len = _bucket_ceil(hard_cap, model_max)
+                generated, truncated, state = _run_window(cache_len)
+        else:
+            while truncated and cache_len < hard_cap:
+                cache_len = _bucket_ceil(min(state[1] + _GEN_HEADROOM, hard_cap), model_max)
+                generated, truncated, state = _run_window(cache_len, resume=state)
     except CaptureError as e:
         _capture_unsupported = True
         print(f"CUDA graph capture is not supported on this system; "
@@ -522,8 +589,15 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     return result, stats
 
 
-def _sample(logits, do_sample, top_p, top_k, temperature):
-    """Top-p (nucleus) sampling. Returns (B, 1) token tensor."""
+def _sample(logits, do_sample, top_p, top_k, temperature, bad=None):
+    """Top-p (nucleus) sampling. Returns (B, 1) token tensor.
+
+    On CUDA, torch.multinomial(p, 1) is ATen's exponential race (argmax of
+    p / Exp(1)) behind validity reads that synchronise the host twice per token.
+    The race is run here directly: the same token from the same RNG stream
+    (checked on an RTX 2060). The validity check stays on the device: `bad`, a
+    bool tensor, is or-ed with whether the distribution held NaN, and the caller
+    reads it once a window."""
     if not do_sample:
         return logits.argmax(dim=-1, keepdim=True)
     if temperature != 1.0:
@@ -544,5 +618,10 @@ def _sample(logits, do_sample, top_p, top_k, temperature):
         logits.scatter_(-1, sorted_idx, sorted_logits)
     probs = F.softmax(logits, dim=-1)
     flat = probs.view(-1, probs.size(-1))
-    sampled = torch.multinomial(flat, num_samples=1)
+    if flat.device.type == "cuda" and bad is not None:
+        bad.logical_or_(torch.isnan(flat).any())
+        q = torch.empty_like(flat).exponential_(1)
+        sampled = torch.argmax(flat / q, dim=-1, keepdim=True)
+    else:
+        sampled = torch.multinomial(flat, num_samples=1)
     return sampled.view(probs.size(0), -1)

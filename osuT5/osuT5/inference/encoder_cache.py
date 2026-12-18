@@ -1,5 +1,9 @@
-"""Bounded CPU audio cache for repeated tiers, key changes and interleaved songs."""
+"""Bounded audio-encoder cache for repeated tiers, key changes and interleaved songs.
+
+The results stay in CPU memory whatever device ran the encoder (the precompute
+returns them there), so a CUDA model's entries take no GPU memory."""
 import hashlib
+import os
 import weakref
 from collections import OrderedDict
 from itertools import chain
@@ -10,8 +14,42 @@ from . import server
 
 
 _LIMIT = 256 * 1024**2
+# A GPU worker holds its weights in VRAM, and a long song's fp16 encoder states
+# (1.5 MiB a window, a window every 1.6 s of music: a 5-minute song is about
+# 280 MiB) would not fit the CPU worker's bound, and a retry or another key
+# mode of the same song would run the encoder again.
+_LIMIT_CUDA = 768 * 1024**2
 _MAX_SONGS = 3
 _entries = OrderedDict()
+
+
+def _limit(model):
+    return _LIMIT_CUDA if model.device.type == "cuda" else _LIMIT
+
+
+# Windows a CUDA encoder pass takes at once, by the card's memory (GiB, at most).
+# The encoder's activations grow with the batch (v32's fp32 encoder side: about
+# 42 MiB a window, 680 MiB at the default 16), and a 6 GB card that runs out does
+# not fail: the driver puts the rest in system memory (its sysmem fallback), where
+# a full song's encoder took 514 s instead of about 8 and what it left there kept
+# slowing the decoder. On an RTX 2060 batches of 4 and 8 ran 5-10% faster than 16
+# (55 and 52 ms a window against 59), so the cap costs nothing.
+_CUDA_BATCH = ((7, 4), (11, 8))
+
+
+def encoder_batch(model, batch_size):
+    """The batch a model's encoder runs at: the caller's, capped on a small GPU.
+    GRG_ENCODER_BATCH sets it. The same on every call for one device, so the
+    cache key (which holds it: batch shapes pick kernels) stays the same."""
+    if model.device.type != "cuda":
+        return batch_size
+    if os.environ.get("GRG_ENCODER_BATCH"):
+        return max(1, int(os.environ["GRG_ENCODER_BATCH"]))
+    try:
+        total = torch.cuda.get_device_properties(model.device).total_memory / 1024**3
+    except (RuntimeError, AssertionError, AttributeError):
+        return batch_size
+    return min([batch_size] + [cap for gib, cap in _CUDA_BATCH if total <= gib])
 
 
 def clear_encoder_cache(model):
@@ -24,8 +62,12 @@ def _inputs(model):
     # The unconditional v32 path in server.precompute_encoder_outputs only uses
     # these modules. A GRG key change replaces transformer.proj_out, never any
     # of these. Unknown layouts retain the conservative whole-model check.
+    # A fp16 GRG worker model keeps its fp32 encoder outside the module tree
+    # (_grg_encoder32); that one is what runs.
     try:
-        encoder = model.transformer.model.encoder
+        encoder = getattr(model, "_grg_encoder32", None)
+        if encoder is None:
+            encoder = model.transformer.model.encoder
         if isinstance(encoder, torch.nn.Module) and isinstance(model.spectrogram, torch.nn.Module):
             parts = [model.spectrogram, encoder]
             if model.project_encoder_input:
@@ -37,10 +79,11 @@ def _inputs(model):
 
 
 def _key(model, frames, batch_size):
-    if (model.training or model.device.type != "cpu" or frames.device.type != "cpu" or frames.dtype != torch.float32
+    device = model.device.type
+    if (model.training or device not in ("cpu", "cuda") or frames.device.type != "cpu" or frames.dtype != torch.float32
             or any(getattr(model, name, True) for name in
                    ("do_style_embed", "do_mapper_embed", "do_difficulty_embed", "do_song_position_embed"))
-            or frames.numel() * frames.element_size() > _LIMIT):
+            or frames.numel() * frames.element_size() > _limit(model)):
         return None
     try:
         state = tuple((id(part), t.data_ptr(), t._version) for part in _inputs(model)
@@ -54,13 +97,17 @@ def _key(model, frames, batch_size):
     digest = hashlib.sha256()
     for row in frames.detach():
         digest.update(row.contiguous().numpy())
-    autocast = torch.is_autocast_enabled("cpu")
-    return (owner, state, frames.shape, digest.digest(), model.dtype, batch_size,
-            getattr(model, "_grg_encoder_threads", torch.get_num_threads()),
-            torch.get_autocast_dtype("cpu") if autocast else None)
+    autocast = torch.is_autocast_enabled(device)
+    # CPU results depend on the thread count; a GPU's on its kernels, which the
+    # device (index) and the fp32-encoder flag pin.
+    threads = getattr(model, "_grg_encoder_threads", torch.get_num_threads()) if device == "cpu" else None
+    return (owner, state, frames.shape, digest.digest(), model.dtype, batch_size, threads,
+            torch.get_autocast_dtype(device) if autocast else None,
+            str(model.device), getattr(model, "_grg_encoder32", None) is not None)
 
 
 def cached_encode(model, frames, cond_kwargs, song_positions, *, batch_size, stats=None):
+    batch_size = encoder_batch(model, batch_size)
     key = _key(model, frames, batch_size)
     for old in list(_entries):
         if old[0]() is None or (key is not None and old[0]() is model and old[1] != key[1]):
@@ -82,15 +129,23 @@ def cached_encode(model, frames, cond_kwargs, song_positions, *, batch_size, sta
     finally:
         if previous != threads:
             torch.set_num_threads(previous)
+        if model.device.type == "cuda":
+            # The activations' blocks go back to the driver: the decoder's static
+            # caches and graphs are made after this, and other processes (the stem
+            # separator) share the card.
+            torch.cuda.empty_cache()
+    if stats is not None:
+        stats["encoder_batch"] = batch_size
     if stats is not None and key is not None:
         stats["encoder_threads"] = threads
         stats["decoder_threads"] = previous
     if key is not None and result.device.type == "cpu" and not result.requires_grad:
         size = result.untyped_storage().nbytes()
-        if size <= _LIMIT:
+        limit = _limit(model)
+        if size <= limit:
             # Count the backing storage (a view can retain a much larger tensor).
             while _entries and (len(_entries) >= _MAX_SONGS or
-                                size + sum(v[1] for v in _entries.values()) > _LIMIT):
+                                size + sum(v[1] for v in _entries.values()) > limit):
                 _entries.popitem(last=False)
             _entries[key] = result, size
     return result
