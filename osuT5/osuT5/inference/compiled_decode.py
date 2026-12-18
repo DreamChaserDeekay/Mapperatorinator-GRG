@@ -34,6 +34,40 @@ class CaptureError(RuntimeError):
     """CUDA graph capture failed (unsupported GPU/backend or model architecture)."""
 
 
+# Opt-in stage timings (GRG_PROFILE=1). Every lap synchronizes the device
+# first, so a profiled decode runs slower than an ordinary one; compare the
+# shares, not the totals. The worker resets and reads this per request.
+PROFILE = {}
+
+
+def profile_reset():
+    PROFILE.clear()
+
+
+class _Laps:
+    """Accumulate device-synchronized section times into PROFILE."""
+
+    def __init__(self, device):
+        self.on = os.environ.get("GRG_PROFILE") == "1" and device.type == "cuda"
+        self.last = 0.
+
+    def start(self):
+        if self.on:
+            torch.cuda.synchronize()
+            self.last = time.perf_counter()
+
+    def lap(self, name):
+        if self.on:
+            torch.cuda.synchronize()
+            now = time.perf_counter()
+            PROFILE[name] = PROFILE.get(name, 0.) + now - self.last
+            self.last = now
+
+    def count(self, name, n=1):
+        if self.on:
+            PROFILE[name] = PROFILE.get(name, 0) + n
+
+
 def neutralize_dynamic_rope(model) -> int:
     """Make dynamic-RoPE decoders (e.g. Mapperatorinator-v30) CUDA-graph capturable.
 
@@ -373,6 +407,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     # max_length and its full-size cache). We must never stop a window short of
     # this just because a bucket was too small.
     hard_cap = min(max_length, model_max)
+    laps = _Laps(device)
 
     def _run_window(cache_len):
         """Prefill + captured decode with a given static-cache length.
@@ -383,8 +418,13 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         cache is cheaper; we start small and only grow on truncation (below).
         """
         win_max = min(hard_cap, cache_len)
+        laps.start()
+        captured = (id(model), eff_batch, cfg_scale, cache_len) not in _decoder_cache
         decoder, cache = _get_decoder(model, eff_batch, cfg_scale, enc_hidden.shape,
                                       model.dtype, cache_len)
+        if captured:
+            laps.lap("capture")
+            laps.count("captures")
         _reset_cache(cache)                    # fresh generation for this window
         decoder.set_encoder_hidden(enc_hidden)  # write this window's encoder state
         if mono_mask is not None:
@@ -405,6 +445,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         )
         prefill_out = model(**prefill_inputs)
         last_logits = prefill_out.logits[:, -1, :].float()  # (B, vocab)
+        laps.lap("prefill")
 
         # Preallocated id buffer: O(1) append + O(1) view of the sequence so far,
         # replacing the per-step growing torch.cat (O(T^2)/window). Processors that
@@ -423,10 +464,12 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
             if mono_mask is not None:
                 last_logits = mono_mask.apply(last_logits)
             proc_logits = logits_processor_list(id_buffer[:, :cur_len], last_logits)
+            laps.lap("process")
             # Temperature is already applied by logits_processor_list, so _sample
             # must NOT re-apply it — pass 1.0. It still handles top-p / top-k, which
             # the processor list omits (matching model.generate's sampling step).
             next_token = _sample(proc_logits, do_sample, top_p, top_k, 1.0)
+            laps.lap("sample")
 
             if host_history:
                 token = next_token.item()
@@ -439,12 +482,16 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
             cur_len += 1
 
             finished = token in eos_set if host_history else torch.isin(next_token, eos_t).any().item()
+            laps.lap("sync")
             if finished:
                 truncated = False
                 break
             cache_position = (positions[cur_len - 1:cur_len] if host_history else
                               torch.tensor([cur_len - 1], device=device, dtype=torch.long))
             last_logits = decoder.replay(next_token, cache_position)
+            laps.lap("replay")
+        laps.count("tokens", len(generated))
+        laps.count("windows")
         return generated, truncated
 
     start_time = time.perf_counter()
@@ -458,6 +505,7 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         # generate far more than the default headroom). Retry once with a cache big
         # enough for the full budget so compiled output matches the non-compiled path.
         if truncated and cache_len < hard_cap:
+            laps.count("bucket_retries")
             cache_len = _bucket_ceil(hard_cap, model_max)
             generated, truncated = _run_window(cache_len)
     except CaptureError as e:
