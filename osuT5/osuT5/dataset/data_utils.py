@@ -666,10 +666,11 @@ class SequenceDatasetMixin:
                 tokens,
             )
 
-        if self.args.timing_random_offset > 0 or self.args.timing_random_offset_2 > 0:
+        # Keep held-out prompts deterministic across checkpoints.
+        if not self.test and (self.args.timing_random_offset > 0 or self.args.timing_random_offset_2 > 0):
             input_tokens[start_random_index:end_index] = randomize_tokens(input_tokens[start_random_index:end_index])
 
-        if self.args.snapping_random_prob > 0:
+        if not self.test and self.args.snapping_random_prob > 0:
             random_snappings = torch.randint_like(input_tokens, low=self.tokenizer.event_start[EventType.SNAPPING], high=self.tokenizer.event_end[EventType.SNAPPING])
             mask = (self.tokenizer.event_start[EventType.SNAPPING] <= input_tokens) & (input_tokens < self.tokenizer.event_end[EventType.SNAPPING])
             mask &= torch.rand_like(input_tokens, dtype=torch.float32) < self.args.snapping_random_prob

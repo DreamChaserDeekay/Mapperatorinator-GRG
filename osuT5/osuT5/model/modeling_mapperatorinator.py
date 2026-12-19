@@ -210,10 +210,14 @@ class Mapperatorinator(PreTrainedModel, GenerationMixin):
 
         loss = None
         if labels is not None:
-            unreduced_loss = self.loss_fn(torch.swapaxes(output.logits, 1, -1), labels)
+            unreduced_loss = nn.functional.cross_entropy(
+                output.logits.float().flatten(0, 1), labels.flatten(),
+                weight=self.loss_fn.weight.float(), reduction="none",
+                ignore_index=LABEL_IGNORE_ID, label_smoothing=self.loss_fn.label_smoothing,
+            ).view_as(labels)
             if sample_weights is not None:
                 unreduced_loss *= sample_weights.unsqueeze(1)
-            loss = unreduced_loss.sum() / (labels != LABEL_IGNORE_ID).sum()
+            loss = unreduced_loss.sum() / (labels != LABEL_IGNORE_ID).sum().clamp_min(1)
 
         return Seq2SeqLMOutput(
             loss=loss,

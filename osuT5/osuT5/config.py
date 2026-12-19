@@ -164,6 +164,7 @@ class DataConfig:
 
 @dataclass
 class DataloaderConfig:
+    trim_decoder_padding: bool = False
     num_workers: int = 8
     pin_memory: bool = True
     drop_last: bool = False
@@ -231,6 +232,8 @@ class TrainConfig:
     compile: bool = True
     device: str = "gpu"
     mixed_precision: Optional[str] = "bf16"
+    gradient_checkpointing: bool = False
+    fp16_init_scale: float = 1024.0
     precision: Optional[str] = None
     attn_implementation: str = "sdpa"
     seed: int = 42

@@ -557,6 +557,23 @@ def get_dataset(args: TrainConfig, **kwargs) -> IterableDataset:
         raise NotImplementedError
 
 
+def collate_trimmed(samples):
+    """Remove only trailing padding common to every row before pinning.
+    Keep left padding, holes, and all targets. Limit allocator fragmentation
+    by rounding lengths up to multiples of 128.
+    """
+    batch = default_collate(samples)
+    if "decoder_attention_mask" not in batch:
+        return batch
+    used = batch["decoder_attention_mask"].bool() | batch["labels"].ne(-100)
+    columns = used.any(dim=0).nonzero()
+    if columns.numel():
+        stop = (int(columns[-1, 0]) // 128 + 1) * 128
+        for name in ("decoder_input_ids", "decoder_attention_mask", "labels"):
+            batch[name] = batch[name][:, :stop].contiguous()
+    return batch
+
+
 def get_dataloaders(tokenizer: Tokenizer, args: TrainConfig, shared: Namespace) -> tuple[DataLoader, DataLoader]:
     parser = OsuParser(args, tokenizer)
     datasets = {
@@ -590,7 +607,7 @@ def get_dataloaders(tokenizer: Tokenizer, args: TrainConfig, shared: Namespace) 
         dataloader_kwargs = dict(
             batch_size=batch_size,
             num_workers=num_workers,
-            collate_fn=default_collate,
+            collate_fn=collate_trimmed if args.dataloader.trim_decoder_padding else default_collate,
             pin_memory=args.dataloader.pin_memory,
             drop_last=args.dataloader.drop_last,
             persistent_workers=num_workers > 0,

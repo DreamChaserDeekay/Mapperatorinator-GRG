@@ -4,7 +4,7 @@ import re
 import torch
 import wandb
 from accelerate import Accelerator, DistributedDataParallelKwargs
-from accelerate.utils import ProjectConfiguration
+from accelerate.utils import GradScalerKwargs, ProjectConfiguration
 from omegaconf import OmegaConf
 
 from osuT5.config import TrainConfig
@@ -52,6 +52,9 @@ def main(args: TrainConfig):
     checkpoint_iteration = get_next_checkpoint_iteration()
 
     ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
+    handlers = [ddp_kwargs]
+    if args.mixed_precision == "fp16":
+        handlers.append(GradScalerKwargs(init_scale=args.fp16_init_scale))
     accelerator = Accelerator(
         cpu=args.device == "cpu",
         mixed_precision=args.mixed_precision,
@@ -64,7 +67,7 @@ def main(args: TrainConfig):
             total_limit=args.checkpoint.local_total_limit,
             iteration=checkpoint_iteration,
         ),
-        kwargs_handlers=[ddp_kwargs],
+        kwargs_handlers=handlers,
     )
     wandb_kwargs = {
         "job_type": "training",
@@ -98,6 +101,12 @@ def main(args: TrainConfig):
         # for n, p in lora_params.items():
         #     print(n, p.sum())
         model.print_trainable_parameters()
+
+    if args.gradient_checkpointing:
+        # LoRA freezes the embeddings. Reentrant checkpointing would lose
+        # gradients when none of a layer's inputs require them.
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.transformer.config.use_cache = False
 
     optimizer = get_optimizer(model, args)
     scheduler = get_scheduler(optimizer, args, accelerator)

@@ -45,8 +45,14 @@ def zeropower_via_newtonschulz5(G, steps=10, eps=1e-7):
     """
     assert len(G.shape) == 2
     a, b, c = (3.4445, -4.7750,  2.0315)
-    X = G.bfloat16()
-    X /= (X.norm() + eps) # ensure top singular value <= 1
+    # Turing lacks native bf16. Normalize in fp32 before narrowing:
+    # small gradients can underflow in half and large ones can overflow.
+    X = G.float()
+    X = X / (X.norm() + eps)
+    if G.is_cuda:
+        X = X.to(torch.bfloat16 if torch.cuda.get_device_capability(G.device)[0] >= 8 else torch.float16)
+    elif G.dtype == torch.bfloat16:
+        X = X.bfloat16()
     if G.size(0) > G.size(1):
         X = X.T
     for _ in range(steps):

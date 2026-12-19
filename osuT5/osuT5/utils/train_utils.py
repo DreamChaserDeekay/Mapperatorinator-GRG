@@ -185,6 +185,8 @@ def maybe_logging(
             stats["weights_l2"] = weights_l2
 
         stats["lr"] = optimizer.param_groups[0]["lr"]
+        if accelerator.scaler is not None:
+            stats["scale"] = accelerator.scaler.get_scale()
         stats["seconds_per_step"] = (
                                             time.time() - shared.last_log
                                     ) / args.logging.every_steps
@@ -258,12 +260,14 @@ def eval_model(
         else:
             all_in_contexts.update(cts["in"])
 
+    sequences = 0
     for batch_id, batch in enumerate(dataloader, start=1):
-        if batch_id == args.eval.steps * args.optim.grad_acc:
+        if batch_id > args.eval.steps * args.optim.grad_acc:
             break
+        sequences += batch["labels"].shape[0]
 
         # We can't use the beatmap idx of the test set because these are not known by the model
-        del batch["beatmap_idx"]
+        batch.pop("beatmap_idx", None)
 
         outputs = forward_eval(model, batch)
 
@@ -277,12 +281,16 @@ def eval_model(
         labels = batch["labels"]
         accelerator.gather_for_metrics((logits, preds, labels))
 
-        # Calculate accuracy metrics
+        # Always log overall loss and token accuracies, including for v32
+        # which has a single context with no input tags.
+        averager.update(get_stats(loss, preds, labels, tokenizer, args))
         if len(args.data.context_types) > 0:
             for cts in args.data.context_types:
                 if isinstance(cts, str):
                     cts = {"out": [ContextType.MAP], "in": [cts]}
 
+                if not cts["in"] and len(args.data.context_types) == 1:
+                    continue
                 ct_index = torch.ones_like(batch['decoder_input_ids'][:, 0], dtype=torch.bool)
                 for c in cts["in"]:
                     ct_index &= torch.max(batch['decoder_input_ids'] ==
@@ -304,17 +312,18 @@ def eval_model(
                 stats = add_prefix(f"{'+'.join(c.value for c in cts['in'])}", stats)
 
                 averager.update(stats)
-        else:
-            stats = get_stats(loss, preds, labels, tokenizer, args)
-            averager.update(stats)
 
-    averager.update({"time": time.time() - shared.last_log})
+    if not sequences:
+        raise ValueError("Held-out split yielded no evaluation sequences")
+    averager.update({"time": time.time() - shared.last_log, "sequences": sequences})
     averaged_stats = averager.average()
     averaged_stats = add_prefix("test", averaged_stats)
     accelerator.log(averaged_stats, step=shared.current_train_step)
     logger.info(averaged_stats)
 
     if "test/loss" in averaged_stats:
+        if not np.isfinite(averaged_stats["test/loss"]):
+            raise FloatingPointError("Non-finite validation loss")
         shared.current_loss = averaged_stats["test/loss"]
 
 
@@ -322,7 +331,7 @@ def calc_loss(loss_fn, logits, labels, sample_weights):
     unreduced_loss = loss_fn(torch.swapaxes(logits, 1, -1), labels)
     if sample_weights is not None:
         unreduced_loss *= sample_weights.unsqueeze(1)
-    return unreduced_loss.sum() / (labels != LABEL_IGNORE_ID).sum()
+    return unreduced_loss.sum() / (labels != LABEL_IGNORE_ID).sum().clamp_min(1)
 
 
 def get_stats(loss, preds, labels, tokenizer, args: TrainConfig):
@@ -409,6 +418,8 @@ def train(
                 train_averager.update(stats)
 
                 if accelerator.sync_gradients:
+                    if not torch.isfinite(train_averager.total["loss"]).item():
+                        raise FloatingPointError(f"Non-finite training loss at step {shared.current_train_step}")
                     stats = maybe_grad_clip_and_grad_calc(model, accelerator, args)
                     train_averager.update(stats)
 
@@ -420,9 +431,13 @@ def train(
                     profiler.step()
 
                 if accelerator.sync_gradients:
+                    if accelerator.scaler is not None:
+                        train_averager.update({"skipped": int(accelerator.optimizer_step_was_skipped)})
                     maybe_logging(model, accelerator, optimizer, train_averager, args, shared)
-                    maybe_eval(model, accelerator, test_dataloader, tokenizer, args, shared)
-                    maybe_save_checkpoint(model, accelerator, args, shared)
+                    # The final evaluation and save happen after the epoch loop.
+                    if shared.current_train_step < args.optim.total_steps:
+                        maybe_eval(model, accelerator, test_dataloader, tokenizer, args, shared)
+                        maybe_save_checkpoint(model, accelerator, args, shared)
 
                     shared.current_train_step += 1
 

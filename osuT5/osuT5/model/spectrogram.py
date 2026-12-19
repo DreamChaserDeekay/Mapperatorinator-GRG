@@ -76,9 +76,12 @@ class MelSpectrogram(nn.Module):
         Returns:
             A batch of Mel spectrograms of size (batch size, n_frames, n_mels).
         """
-        spectrogram = self.transform(samples)
-        if self.log_scale:
-            spectrogram = torch.log1p(spectrogram)
+        # fp32 buffers alone do not prevent AMP from downcasting the mel
+        # projection. Power spectra can exceed fp16 range *before* log1p.
+        with torch.autocast(device_type=samples.device.type, enabled=False):
+            spectrogram = self.transform(samples.float())
+            if self.log_scale:
+                spectrogram = torch.log1p(spectrogram)
         spectrogram = spectrogram.permute(0, 2, 1)
         return spectrogram
 
