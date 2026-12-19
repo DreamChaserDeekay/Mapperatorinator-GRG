@@ -78,6 +78,46 @@ def _inputs(model):
     return [model]
 
 
+def _guard_enabled(model):
+    # The worker keeps the fp32 encoder outside the decoder module tree.
+    # Reuse those master weights with AMP, without mutating either module.
+    return (os.environ.get("GRG_GUARDED_FP16") == "1" and model.device.type == "cuda"
+            and model.dtype == torch.float16 and getattr(model, "_grg_encoder32", None) is not None
+            and getattr(model.spectrogram, "log_scale", False))
+
+
+def _guarded_encode(model, frames, cond_kwargs, song_positions, batch_size, stats):
+    """Retry just a bad chunk in fp32. Test after casting to decoder dtype."""
+    if not len(frames) or batch_size < 1:
+        raise ValueError("Expected audio and a positive encoder batch size")
+    result = None
+    for start in range(0, len(frames), batch_size):
+        region = slice(start, start + batch_size)
+        conds = {k: v if v is None or v.numel() == 1 else v[region] for k, v in cond_kwargs.items()}
+        positions = None if song_positions is None else song_positions[region]
+
+        def encode(amp):
+            with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
+                return server.precompute_encoder_outputs(
+                    model, frames[region], conds, positions, batch_size=batch_size,
+                ).to(torch.float16)
+
+        hidden = encode(True)
+        if not torch.isfinite(hidden).all():
+            if stats is not None:
+                stats["encoder_fp32_retries"] = stats.get("encoder_fp32_retries", 0) + 1
+            hidden = encode(False)
+            if not torch.isfinite(hidden).all():
+                from .compiled_decode import NonFiniteLogits
+                raise NonFiniteLogits("Non-finite encoder states after fp32 retry")
+        if result is None:
+            result = hidden.new_empty((len(frames), *hidden.shape[1:]))
+        result[region] = hidden
+    if stats is not None:
+        stats["encoder_guarded_chunks"] = (len(frames) + batch_size - 1) // batch_size
+    return result
+
+
 def _key(model, frames, batch_size):
     device = model.device.type
     if (model.training or device not in ("cpu", "cuda") or frames.device.type != "cpu" or frames.dtype != torch.float32
@@ -103,7 +143,7 @@ def _key(model, frames, batch_size):
     threads = getattr(model, "_grg_encoder_threads", torch.get_num_threads()) if device == "cpu" else None
     return (owner, state, frames.shape, digest.digest(), model.dtype, batch_size, threads,
             torch.get_autocast_dtype(device) if autocast else None,
-            str(model.device), getattr(model, "_grg_encoder32", None) is not None)
+            str(model.device), getattr(model, "_grg_encoder32", None) is not None, _guard_enabled(model))
 
 
 def cached_encode(model, frames, cond_kwargs, song_positions, *, batch_size, stats=None):
@@ -125,7 +165,10 @@ def cached_encode(model, frames, cond_kwargs, song_positions, *, batch_size, sta
     try:
         if previous != threads:
             torch.set_num_threads(threads)
-        result = server.precompute_encoder_outputs(model, frames, cond_kwargs, song_positions, batch_size=batch_size)
+        if _guard_enabled(model):
+            result = _guarded_encode(model, frames, cond_kwargs, song_positions, batch_size, stats)
+        else:
+            result = server.precompute_encoder_outputs(model, frames, cond_kwargs, song_positions, batch_size=batch_size)
     finally:
         if previous != threads:
             torch.set_num_threads(previous)

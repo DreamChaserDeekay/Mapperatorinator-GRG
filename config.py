@@ -32,6 +32,8 @@ class InferenceConfig:
     mania_repeat_spans: list[dict[str, float]] = field(default_factory=list)  # Verified repeats, in ms (GRG)
     mania_melody: list[list[float]] = field(default_factory=list)  # Optional ms, register, confidence, pitch
     mania_density: float = 0.0  # Soft reference notes/s for repeated chords only
+    grg_macro_batch: int = 1  # 2-4 overlapping time-first mania segments on CUDA
+    grg_section_ms: list[float] = field(default_factory=list)
     grg_accelerate: bool = False  # Single-stream CPU blocks and bounded encoder reuse
     scroll_speed_ratio: Optional[float] = None  # Ratio of how many scroll speed changes to generate in mania and taiko
     descriptors: Optional[list[str]] = None  # List of descriptors to use for style

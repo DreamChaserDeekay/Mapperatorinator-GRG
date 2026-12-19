@@ -105,6 +105,38 @@ def neutralize_dynamic_rope(model) -> int:
     return count
 
 
+class _HostMonotonicMask:
+    """Keep the last timestamp since SOS in each CPU token stream."""
+
+    def __init__(self, tokenizer):
+        self.start = tokenizer.event_start[EventType.TIME_SHIFT]
+        self.end = tokenizer.event_end[EventType.TIME_SHIFT]
+        self.sos = {tokenizer.sos_id, *getattr(tokenizer, "context_sos", {}).values()}
+
+    def init_from_prompt(self, ids):
+        self.limits = [self.start] * len(ids)
+        for row, prompt in enumerate(ids.tolist()):
+            for token in reversed(prompt):
+                if token in self.sos:
+                    break
+                if self.start <= token < self.end:
+                    self.limits[row] = token
+                    break
+
+    def apply(self, scores):
+        for row, limit in enumerate(self.limits):
+            if limit > self.start:
+                scores[row, self.start:limit] = -torch.inf
+        return scores
+
+    def update(self, tokens):
+        for row, token in enumerate(tokens):
+            if token in self.sos:
+                self.limits[row] = self.start
+            elif self.start <= token < self.end:
+                self.limits[row] = token
+
+
 class _IncrementalMonotonicMask:
     """O(1)-per-step replacement for MonotonicTimeShiftLogitsProcessor.
 
@@ -209,8 +241,21 @@ class CUDAGraphDecoder:
             self._static_inputs[k].copy_(t)
         self._extra_kwargs = {k: v for k, v in probe.items() if not isinstance(v, torch.Tensor)}
 
+        # Different prompt lengths share a physical KV position. Keep the
+        # left padding masked on *every* replay, and index RoPE in each
+        # row's unpadded coordinates, as in the eager prefill.
+        self.row_mask = None
+        if self.batch_size > 1 and cache.cfg_scale <= 1:
+            length = cache.get_max_cache_shape()
+            self.row_mask = torch.ones((self.batch_size, length), dtype=torch.bool, device=model.device)
+            self.padding = torch.zeros((self.batch_size, 1), dtype=torch.long, device=model.device)
+
         def forward_only():
-            outputs = model(**{**self._extra_kwargs, **self._static_inputs})
+            inputs = {**self._extra_kwargs, **self._static_inputs}
+            if self.row_mask is not None:
+                inputs["decoder_attention_mask"] = self.row_mask
+                inputs["decoder_position_ids"] = (inputs["cache_position"] - self.padding).clamp_min(0)
+            outputs = model(**inputs)
             self.static_logits.copy_(outputs.logits[:, -1, :].float())
 
         # Warmup on a side stream (required for cudagraph capture safety)
@@ -229,6 +274,13 @@ class CUDAGraphDecoder:
     def set_encoder_hidden(self, enc_hidden):
         """Copy a new encoder hidden state into the static buffer (per window)."""
         self.static_enc_hidden.copy_(enc_hidden)
+
+    def set_prompt_mask(self, mask):
+        self.row_mask.fill_(True)
+        self.padding.zero_()
+        if mask is not None:
+            self.row_mask[:, :mask.shape[1]].copy_(mask)
+            self.padding.copy_((mask == 0).sum(-1, keepdim=True))
 
     def replay(self, token, cache_position):
         """Write the only two per-step inputs into the static buffers, replay.
@@ -363,6 +415,14 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     for this process.
     """
     global _capture_unsupported
+    rows = model_kwargs["decoder_input_ids"].shape[0]
+    batched = rows > 1
+    if batched and (rows > 4 or generate_kwargs.get("cfg_scale", 1.) > 1
+                    or generate_kwargs.get("types_first", False)
+                    or generate_kwargs.get("num_beams", 1) != 1):
+        raise ValueError("Batched CUDA decode requires 2-4 time-first rows without beams or CFG")
+    if _capture_unsupported and batched:
+        raise CaptureError("CUDA graph capture unavailable")
     if _capture_unsupported:
         return model_generate(model, tokenizer, model_kwargs, generate_kwargs)
     # Shallow copies so a capture-failure fallback still sees the kwargs consumed below
@@ -404,14 +464,20 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     device = model.device
 
     eff_batch = decoder_input_ids.shape[0] * (2 if (cfg_scale > 1 and negative_prompt is not None) else 1)
-    eos_token_ids = get_eos_token_id(tokenizer, lookback_time=lookback_time,
-                                     lookahead_time=lookahead_time, context_type=context_type)
+    end_times = generate_kwargs.pop("row_lookahead", [lookahead_time] * rows)
+    eos_sets = [frozenset(get_eos_token_id(tokenizer, lookback_time=lookback_time,
+                                           lookahead_time=end, context_type=context_type)) for end in end_times]
+    if len(eos_sets) != rows:
+        raise ValueError("Expected one lookahead per row")
     logits_processor_list = build_logits_processors(
         tokenizer, cfg_scale, timeshift_bias, types_first, temperature,
         timing_temperature, mania_column_temperature, taiko_hit_temperature,
         lookback_time, device,
     )
     guide = generate_kwargs.pop("repeat_guide", None)
+    row_guides = generate_kwargs.pop("row_guides", [None] * rows)
+    if len(row_guides) != rows or (batched and guide is not None):
+        raise ValueError("Expected one guide per row")
     if guide is not None:
         logits_processor_list.append(guide)
     # Hoist MonotonicTimeShift out of the per-step list into an O(1) incremental
@@ -422,13 +488,14 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     # The guided single-chart path needs a short suffix. Sampling already
     # reads one scalar for EOS, so keep those IDs on the host rather than
     # launching a history scan on the GPU for every generated token.
-    host_history = (decoder_input_ids.shape[0] == 1 and cfg_scale <= 1
-                    and os.environ.get("GRG_HOST_HISTORY", "1" if guide is not None else "0") == "1")
-    if cfg_scale <= 1 and not host_history:
+    host_history = batched or (
+        cfg_scale <= 1 and os.environ.get("GRG_HOST_HISTORY", "1" if guide is not None else "0") == "1"
+    )
+    if cfg_scale <= 1:
         rest = LogitsProcessorList([p for p in logits_processor_list
                                     if not isinstance(p, MonotonicTimeShiftLogitsProcessor)])
         if len(rest) != len(logits_processor_list):  # one was actually removed
-            mono_mask = _IncrementalMonotonicMask(tokenizer, device)
+            mono_mask = _HostMonotonicMask(tokenizer) if host_history else _IncrementalMonotonicMask(tokenizer, device)
             logits_processor_list = rest
 
     prompt_len = decoder_input_ids.shape[1]
@@ -436,10 +503,11 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
     model_max = model.config.max_target_positions
     enc_hidden = encoder_outputs.last_hidden_state  # (B, L_enc, D)
     if host_history:
-        eos_set = frozenset(eos_token_ids)
         positions = torch.arange(model_max, device=device)
     else:
-        eos_t = torch.tensor(eos_token_ids, device=device, dtype=torch.long)
+        eos_t = torch.tensor(list(eos_sets[0]), device=device, dtype=torch.long)
+    done = [False] * rows
+    row_lengths = [0] * rows
     # The true generation limit, matching the non-compiled path (which caps at
     # max_length and its full-size cache). We must never stop a window short of
     # this just because a bucket was too small.
@@ -466,7 +534,11 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         if captured:
             laps.lap("capture")
             laps.count("captures")
+        if batched:
+            decoder.set_prompt_mask(decoder_attention_mask)
         if resume is None:
+            done[:] = [False] * rows
+            row_lengths[:] = [0] * rows
             _reset_cache(cache)                # fresh generation for this window
         else:
             # Keep the shared cross-attention keys and values this window holds.
@@ -474,9 +546,6 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         decoder.set_encoder_hidden(enc_hidden)  # write this window's encoder state
 
         if resume is None:
-            if mono_mask is not None:
-                mono_mask.init_from_prompt(decoder_input_ids)  # reset per window
-
             # 1. PREFILL (eager) — process the whole prompt, fill the cache. Must use
             # the SAME cache object the graph references so decode steps see it.
             cache_position = torch.arange(prompt_len, device=device)
@@ -507,6 +576,8 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         id_buffer = torch.empty((b0, win_max), dtype=torch.long, device="cpu" if host_history else device)
         if resume is None:
             id_buffer[:, :prompt_len] = decoder_input_ids
+            if mono_mask is not None:
+                mono_mask.init_from_prompt(id_buffer[:, :prompt_len])
         else:
             id_buffer[:, :cur_len] = src_ids[:, :cur_len]
 
@@ -521,6 +592,14 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
             if mono_mask is not None:
                 last_logits = mono_mask.apply(last_logits)
             proc_logits = logits_processor_list(id_buffer[:, :cur_len], last_logits)
+            if batched:
+                for row, prior in enumerate(row_guides):
+                    if done[row]:
+                        # A completed row must not spoil the window's NaN guard.
+                        proc_logits[row].zero_()
+                    elif prior is not None:
+                        span = slice(row, row + 1)
+                        proc_logits[span] = prior(id_buffer[span, :cur_len], proc_logits[span])
             laps.lap("process")
             # Temperature is already applied by logits_processor_list, so _sample
             # must NOT re-apply it — pass 1.0. It still handles top-p / top-k, which
@@ -529,16 +608,26 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
             laps.lap("sample")
 
             if host_history:
-                token = next_token.item()
-                id_buffer[0, cur_len] = token
+                # One D2H read for the entire batch. Include the terminating
+                # token, then pad just this row while its neighbours continue.
+                tokens = next_token.reshape(-1).tolist()
+                for row, token in enumerate(tokens):
+                    if done[row]:
+                        token = tokens[row] = pad_token_id or 0
+                        next_token[row, 0] = token
+                    else:
+                        row_lengths[row] += 1
+                        done[row] = token in eos_sets[row]
+                    id_buffer[row, cur_len] = token
+                finished = all(done)
             else:
                 id_buffer[:, cur_len] = next_token.reshape(b0)
+                finished = torch.isin(next_token, eos_t).any().item()
             generated.append(next_token)
             if mono_mask is not None:
-                mono_mask.update(next_token)
+                mono_mask.update(tokens if host_history else next_token)
             cur_len += 1
 
-            finished = token in eos_set if host_history else torch.isin(next_token, eos_t).any().item()
             laps.lap("sync")
             if finished:
                 truncated = False
@@ -576,6 +665,8 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
                 cache_len = _bucket_ceil(min(state[1] + _GEN_HEADROOM, hard_cap), model_max)
                 generated, truncated, state = _run_window(cache_len, resume=state)
     except CaptureError as e:
+        if batched:
+            raise
         _capture_unsupported = True
         print(f"CUDA graph capture is not supported on this system; "
               f"falling back to the stock generate loop. ({e})")
@@ -586,6 +677,8 @@ def model_generate_compiled(model, tokenizer, model_kwargs, generate_kwargs):
         (decoder_input_ids.shape[0], 0), dtype=torch.long, device=device)
     result = torch.cat([decoder_input_ids, gen_tensor], dim=1).cpu()
     stats = _build_generation_stats(result, model_kwargs, pad_token_id, elapsed)
+    if batched:
+        stats["row_lengths"] = row_lengths
     return result, stats
 
 
@@ -607,21 +700,26 @@ def _sample(logits, do_sample, top_p, top_k, temperature, bad=None):
         vals, _ = torch.topk(logits, top_k)
         thresh = vals[..., -1, None]
         logits = torch.where(logits < thresh, torch.full_like(logits, -float('inf')), logits)
+    sorted_idx = None
     if 0 < top_p < 1.0:
         sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
-        cum_probs = F.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
-        remove = cum_probs > top_p
-        remove[..., 1:] = remove[..., :-1].clone()
-        remove[..., 0] = False
-        sorted_logits = sorted_logits.masked_fill(remove, -float('inf'))
-        logits = torch.full_like(logits, -float('inf'))
-        logits.scatter_(-1, sorted_idx, sorted_logits)
-    probs = F.softmax(logits, dim=-1)
+        probs = F.softmax(sorted_logits, dim=-1)
+        # Keep the first token that crosses top_p. Both multinomial and the
+        # exponential race accept unnormalized weights. Stay in sorted order.
+        remove = probs.cumsum(dim=-1)[..., :-1] > top_p
+        probs[..., 1:].masked_fill_(remove, 0)
+    else:
+        probs = F.softmax(logits, dim=-1)
     flat = probs.view(-1, probs.size(-1))
     if flat.device.type == "cuda" and bad is not None:
         bad.logical_or_(torch.isnan(flat).any())
         q = torch.empty_like(flat).exponential_(1)
+        if sorted_idx is not None:
+            # Assign each original token its original RNG draw.
+            q = q.gather(-1, sorted_idx)
         sampled = torch.argmax(flat / q, dim=-1, keepdim=True)
     else:
         sampled = torch.multinomial(flat, num_samples=1)
+    if sorted_idx is not None:
+        sampled = sorted_idx.gather(-1, sampled)
     return sampled.view(probs.size(0), -1)

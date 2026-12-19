@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time as _time
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +13,7 @@ from slider import Beatmap, TimingPoint
 from tqdm import tqdm
 
 from config import InferenceConfig
-from .compiled_decode import model_generate_compiled
+from .compiled_decode import CaptureError, model_generate_compiled
 from .repeat_guide import repeat_guide, without_tail_starts
 from .server import InferenceClient, model_generate, model_forward, precompute_encoder_outputs
 from ..dataset.osu_parser import OsuParser
@@ -192,13 +193,11 @@ class Processor(object):
                 for key in ("generated_tokens", "block_calls", "repeat_drafts"):
                     self.grg_stats[key] = self.grg_stats.get(key, 0) + stats[key]
                 return result, stats
-        # Batch-1 requests with precomputed encoder outputs go through the fast
-        # decoder loop when enabled (it is captured for a fixed batch size and
-        # cannot do beam search). With an InferenceClient the equivalent dispatch
-        # happens on the server.
+        # Variable prompts are supported only on the time-first macro path.
+        # Each physical batch size has its own graph and cache.
         if (self.fast_decoder_loop
                 and isinstance(model_kwargs.get('encoder_outputs'), torch.Tensor)
-                and model_kwargs['encoder_outputs'].shape[0] == 1
+                and (model_kwargs['encoder_outputs'].shape[0] == 1 or "row_guides" in generate_kwargs2)
                 and self.num_beams == 1):
             return model_generate_compiled(self.model, self.tokenizer, model_kwargs, generate_kwargs2)
         return model_generate(self.model, self.tokenizer, model_kwargs, generate_kwargs2)
@@ -414,6 +413,24 @@ class Processor(object):
 
             if verbose:
                 print(f"Generating {context['context_type'].value}")
+
+            rows = int(os.environ.get("GRG_MACRO_BATCH", getattr(self.args, "grg_macro_batch", 1)))
+            if (2 <= rows <= 4 and song_length >= 90_000 and n_windows >= rows * 2
+                    and self.args.gamemode == 3 and context["context_type"] == ContextType.MAP
+                    and not self.add_to_beatmap and not context["events"]
+                    and not self.types_first and self.lookback_time > 0 and self.lookahead_time > 0
+                    and self.fast_decoder_loop and self.num_beams == 1 and self.cfg_scale == 1
+                    and not isinstance(self.model, InferenceClient) and self.model.device.type == "cuda"):
+                from .macro_decode import generate_segments
+                try:
+                    generate_segments(self, rows, all_frames, frame_times, enc_hidden, in_context,
+                                      out_context[:i + 1], model_kwargs, req_special_tokens,
+                                      repeat_spans, guide_keys)
+                    continue
+                except CaptureError:
+                    # No segments were committed. Fall through to serial decoding.
+                    self.grg_stats["macro_capture_failed"] = True
+
             tokens_per_second_meter = self._create_tokens_per_second_meter()
             iterator = tqdm(list(zip(range(n_windows), frame_times)), dynamic_ncols=True) if verbose else zip(range(n_windows), frame_times)
             for sequence_index, (wi, frame_time) in enumerate(iterator):
